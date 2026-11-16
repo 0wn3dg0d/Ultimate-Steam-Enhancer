@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ultimate Steam Enhancer
 // @namespace    https://store.steampowered.com/
-// @version      2.1.9.5
+// @version      2.1.9.6
 // @description  Добавляет множество функций для улучшения взаимодействия с магазином и сообществом (Полный список на странице скрипта)
 // @author       0wn3df1x
 // @contributor  cmrd-a
@@ -10,6 +10,7 @@
 // @require      https://cdnjs.cloudflare.com/ajax/libs/noUiSlider/15.7.1/nouislider.min.js
 // @require      https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js
 // @require      https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0/dist/chartjs-plugin-datalabels.min.js
+// @require      https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js
 // @match        https://store.steampowered.com/*
 // @match        *://*steamcommunity.com/*
 // @grant        GM_xmlhttpRequest
@@ -46,7 +47,6 @@
 // @connect      cdn-contentprod.azureedge.net
 // @connect      cdn-resize.enaza.games
 // @connect      cdn-static.enaza.games
-// @connect      www.igromagaz.ru
 // @connect      gamesforfarm.com
 // @connect      shared.fastly.steamstatic.com
 // @connect      i.imgur.com
@@ -62,7 +62,7 @@
 // @connect      ggsel.net
 // @connect      cdn.ggsel.com
 // @connect      explorer.kupikod.com
-// @connect      rushbe.ru
+// @connect      fogplay.mts.ru
 // @connect      igm.gg
 // @connect      sous-buy.ru
 // @connect      sous-buy.shop
@@ -89,6 +89,20 @@
 
     const FALLBACK_REGIONS = ['us', 'ch', 'kz', 'jp'];
 
+    function isSteamDomain(hostname) {
+        if (!hostname) return false;
+        const lower = hostname.toLowerCase();
+        return ['steamcommunity.com', 'steampowered.com'].some(
+            domain => lower === domain || lower.endsWith('.' + domain)
+        );
+    }
+
+    function getConfiguredIncognitoRegion() {
+        const savedSettings = GM_getValue('useSettings', {});
+        const region = savedSettings.incognitoDefaultRegion || GM_getValue('use_incognito_default_region', 'US');
+        return String(region).trim().toLowerCase() || 'us';
+    }
+
     function makeGMRequest(options) {
         return new Promise((resolve, reject) => {
             options.onload = (response) => {
@@ -105,13 +119,16 @@
     }
 
     function injectPageAndRunModules(responseText) {
-        for (let i = 1; i < 99999; i++) {
-            window.clearInterval(i);
-            window.clearTimeout(i);
-        }
+        try {
+            window.stop();
+        } catch (e) {}
 
         const injectionScript = `
             <script type="text/javascript">
+                document.cookie = "birthtime=631152001; path=/; max-age=31536000";
+                document.cookie = "lastagecheckage=1-January-1990; path=/; max-age=31536000";
+                document.cookie = "wants_mature_content=1; path=/; max-age=31536000";
+                document.cookie = "mature_content=1; path=/; max-age=31536000";
                 window.addEventListener('DOMContentLoaded', () => {
                     window.USE_unlocked_page_ready = true;
                     window.IS_USE_INCOGNITO = true;
@@ -120,7 +137,24 @@
             </script>
         `;
 
-        const modifiedResponseText = responseText.replace('</head>', `${injectionScript}</head>`);
+        let reactMainScriptTag = '';
+        let cleanedHtml = responseText.replace(
+            /<script\b[^>]*\bsrc=["'][^"']*\/applications\/store\/main\.js[^"']*["'][^>]*><\/script>/gi,
+            (match) => {
+                reactMainScriptTag = match.replace(/\b(defer|async)\b/gi, '');
+                return '';
+            }
+        );
+
+        let modifiedResponseText = cleanedHtml.includes('</head>')
+            ? cleanedHtml.replace('</head>', `${injectionScript}</head>`)
+            : `${injectionScript}${cleanedHtml}`;
+
+        if (reactMainScriptTag) {
+            modifiedResponseText = modifiedResponseText.includes('</body>')
+                ? modifiedResponseText.replace('</body>', `${reactMainScriptTag}</body>`)
+                : `${modifiedResponseText}${reactMainScriptTag}`;
+        }
 
         document.open();
         document.write(modifiedResponseText);
@@ -133,14 +167,15 @@
             if (window.IS_USE_INCOGNITO) {
                 const link = event.target.closest('a');
                 if (link && link.href) {
-                    if (link.protocol.startsWith('javascript:') || link.getAttribute('href').startsWith('#')) {
+                    const rawHref = link.getAttribute('href') || '';
+                    if (link.protocol.startsWith('javascript:') || rawHref.startsWith('#')) {
                         return;
                     }
 
                     try {
                         const targetUrl = new URL(link.href, window.location.href);
 
-                        if (targetUrl.hostname.endsWith('steamcommunity.com') || targetUrl.hostname.endsWith('steampowered.com')) {
+                        if (isSteamDomain(targetUrl.hostname)) {
                             console.log('[U.S.E.] Intercepted incognito navigation to:', targetUrl.href);
                             event.preventDefault();
                             event.stopPropagation();
@@ -170,6 +205,154 @@
                 }
             }
         }, 250);
+    }
+
+    function initFallbackCarouselIfNeeded() {
+        if (!unsafeWindow.IS_USE_INCOGNITO && !window.IS_USE_INCOGNITO) {
+            return;
+        }
+
+        setTimeout(() => {
+            const carouselEl = document.querySelector('.gamehighlight_desktopcarousel[data-props]');
+            if (!carouselEl || carouselEl.children.length > 0) return;
+
+            let props;
+            try {
+                props = JSON.parse(carouselEl.getAttribute('data-props'));
+            } catch (e) {
+                console.error('[U.S.E. Carousel] Не удалось распарсить data-props:', e);
+                return;
+            }
+
+            const trailers = (props.trailers || []).map(t => ({
+                type: 'video',
+                title: t.title || 'Трейлер',
+                thumb: t.thumbnail,
+                poster: t.poster,
+                hls: t.hlsManifest
+            }));
+
+            const screenshots = (props.screenshots || []).map(s => ({
+                type: 'image',
+                thumb: s.thumbnail,
+                standard: s.standard,
+                full: s.full
+            }));
+
+            const items = [...trailers, ...screenshots];
+            if (items.length === 0) return;
+
+            const skeleton = document.querySelector('.gamehighlight_desktopskeleton');
+            if (skeleton) skeleton.style.display = 'none';
+
+            GM_addStyle(`
+                .gamehighlight_desktopcarousel { width: 100% !important; display: block !important; }
+                .use-fb-carousel { background: #000; position: relative; width: 100%; user-select: none; font-family: "Motiva Sans", sans-serif; }
+                .use-fb-stage { width: 100%; aspect-ratio: 16 / 9; background: #000; display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; }
+                .use-fb-stage img { width: 100%; height: 100%; object-fit: contain; cursor: zoom-in; }
+                .use-fb-stage video { width: 100%; height: 100%; background: #000; }
+                .use-fb-nav { position: absolute; top: 50%; transform: translateY(-50%); background: rgba(0,0,0,0.65); color: #fff; border: 1px solid rgba(255,255,255,0.2); width: 34px; height: 54px; cursor: pointer; font-size: 20px; display: flex; align-items: center; justify-content: center; z-index: 5; transition: background 0.15s; }
+                .use-fb-nav:hover { background: rgba(102, 192, 244, 0.8); color: #000; }
+                .use-fb-prev { left: 0; border-radius: 0 4px 4px 0; }
+                .use-fb-next { right: 0; border-radius: 4px 0 0 4px; }
+                .use-fb-strip { display: flex; gap: 4px; overflow-x: auto; padding: 6px 4px; background: #0b1016; scrollbar-width: thin; scrollbar-color: #3d4450 #0b1016; }
+                .use-fb-strip::-webkit-scrollbar { height: 8px; }
+                .use-fb-strip::-webkit-scrollbar-track { background: #0b1016; }
+                .use-fb-strip::-webkit-scrollbar-thumb { background: #3d4450; border-radius: 4px; }
+                .use-fb-thumb { position: relative; flex: 0 0 116px; height: 65px; cursor: pointer; border: 2px solid transparent; opacity: 0.65; transition: opacity 0.15s, border-color 0.15s; box-sizing: border-box; }
+                .use-fb-thumb:hover { opacity: 0.95; }
+                .use-fb-thumb.active { border-color: #66c0f4; opacity: 1; }
+                .use-fb-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+                .use-fb-play-badge { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 28px; height: 28px; background: rgba(0,0,0,0.75); border: 1px solid #fff; border-radius: 50%; color: #fff; display: flex; align-items: center; justify-content: center; font-size: 12px; padding-left: 2px; }
+                .use-fb-counter { position: absolute; top: 8px; right: 10px; background: rgba(0,0,0,0.7); color: #c6d4df; font-size: 12px; padding: 2px 8px; border-radius: 3px; z-index: 4; pointer-events: none; }
+            `);
+
+            carouselEl.innerHTML = `
+                <div class="use-fb-carousel">
+                    <div class="use-fb-stage">
+                        <span class="use-fb-counter"></span>
+                        <button type="button" class="use-fb-nav use-fb-prev" title="Назад">&#10094;</button>
+                        <div class="use-fb-media" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"></div>
+                        <button type="button" class="use-fb-nav use-fb-next" title="Вперёд">&#10095;</button>
+                    </div>
+                    <div class="use-fb-strip"></div>
+                </div>
+            `;
+
+            const stageMedia = carouselEl.querySelector('.use-fb-media');
+            const counterEl = carouselEl.querySelector('.use-fb-counter');
+            const stripEl = carouselEl.querySelector('.use-fb-strip');
+            let currentIndex = 0;
+            let activeHls = null;
+
+            const thumbEls = items.map((item, idx) => {
+                const div = document.createElement('div');
+                div.className = 'use-fb-thumb';
+                const img = document.createElement('img');
+                img.src = item.thumb;
+                img.loading = 'lazy';
+                div.appendChild(img);
+
+                if (item.type === 'video') {
+                    const badge = document.createElement('div');
+                    badge.className = 'use-fb-play-badge';
+                    badge.textContent = '▶';
+                    div.appendChild(badge);
+                }
+
+                div.addEventListener('click', () => showSlide(idx));
+                stripEl.appendChild(div);
+                return div;
+            });
+
+            function showSlide(index) {
+                if (activeHls) {
+                    activeHls.destroy();
+                    activeHls = null;
+                }
+
+                currentIndex = (index + items.length) % items.length;
+                const item = items[currentIndex];
+                counterEl.textContent = `${currentIndex + 1} / ${items.length}`;
+
+                thumbEls.forEach((el, i) => el.classList.toggle('active', i === currentIndex));
+                thumbEls[currentIndex]?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+
+                stageMedia.innerHTML = '';
+
+                if (item.type === 'video') {
+                    const video = document.createElement('video');
+                    video.controls = true;
+                    video.poster = item.poster || '';
+                    video.muted = true;
+                    video.autoplay = true;
+                    video.playsInline = true;
+                    stageMedia.appendChild(video);
+
+                    if (typeof Hls !== 'undefined' && Hls.isSupported() && item.hls) {
+                        activeHls = new Hls({ enableWorker: false });
+                        activeHls.loadSource(item.hls);
+                        activeHls.attachMedia(video);
+                    } else if (item.hls && video.canPlayType('application/vnd.apple.mpegurl')) {
+                        video.src = item.hls;
+                    }
+                } else {
+                    const img = document.createElement('img');
+                    img.src = item.standard || item.full;
+                    img.title = 'Открыть в полном размере';
+                    img.addEventListener('click', () => {
+                        if (item.full) window.open(item.full, '_blank', 'noopener,noreferrer');
+                    });
+                    stageMedia.appendChild(img);
+                }
+            }
+
+            carouselEl.querySelector('.use-fb-prev').addEventListener('click', () => showSlide(currentIndex - 1));
+            carouselEl.querySelector('.use-fb-next').addEventListener('click', () => showSlide(currentIndex + 1));
+
+            showSlide(0);
+            console.log(`[U.S.E. Carousel] Отрисована резервная галерея (${trailers.length} видео, ${screenshots.length} скриншотов).`);
+        }, 1200);
     }
 
     async function handleComplexBypass() {
@@ -262,13 +445,48 @@
         }
     }
 
+    function isValidUnlockedResponse(response, targetUrlObj) {
+        const html = response.responseText || '';
+
+        const isRegionBlocked = html.includes('Данный товар недоступен в вашем регионе')
+                             || html.includes('is not available in your country')
+                             || html.includes('This item is currently unavailable in your region')
+                             || html.includes('Этот центр сообщества недоступен в вашем регионе')
+                             || html.includes('This Community Hub is not available in your region');
+        if (isRegionBlocked) {
+            return { ok: false, reason: 'region_blocked' };
+        }
+
+        const isAgeGate = html.includes('agegate_birthday_selector')
+                       || html.includes('id="app_agegate"')
+                       || (response.finalUrl && response.finalUrl.includes('/agecheck/'));
+        if (isAgeGate) {
+            return { ok: false, reason: 'age_gate' };
+        }
+
+        if (response.finalUrl) {
+            try {
+                const finalUrlObj = new URL(response.finalUrl);
+                if (finalUrlObj.pathname === '/' && targetUrlObj.pathname !== '/') {
+                    return { ok: false, reason: 'redirected_to_home' };
+                }
+            } catch (e) {}
+        }
+
+        if (targetUrlObj.pathname.includes('/app/') && html.includes('home.js')) {
+            return { ok: false, reason: 'home_page_html' };
+        }
+
+        return { ok: true };
+    }
+
     async function attemptBypassWithFallbacks(targetUrl, statusElement) {
         statusElement.textContent = 'Шаг 1: Получение анонимной сессии...';
         const { sessionid, browserid } = await getAnonymousSession();
         const baseCookies = `sessionid=${sessionid}; browserid=${browserid};`;
-        const ageBypassCookies = `birthtime=631152001; wants_mature_content=1;`;
+        const ageBypassCookies = `birthtime=631152001; lastagecheckage=1-January-1990; wants_mature_content=1; mature_content=1;`;
 
-        const userDefaultRegion = GM_getValue('use_incognito_default_region', 'US').toLowerCase();
+        const userDefaultRegion = getConfiguredIncognitoRegion();
         const regionsToTry = [...new Set([userDefaultRegion, ...FALLBACK_REGIONS])];
 
         let success = false;
@@ -284,51 +502,24 @@
             statusElement.textContent = `Шаг ${i + 2}/${regionsToTry.length + 1}: Попытка обхода через регион [${regionCode.toUpperCase()}]...`;
 
             try {
-                const initialPageResponse = await makeGMRequest({
+                const pageResponse = await makeGMRequest({
                     method: "GET",
                     url: gamePageUrl.href,
                     headers: {
-                        'Cookie': `${baseCookies} ${countryCookie}`,
+                        'Cookie': `${baseCookies} ${countryCookie} ${ageBypassCookies}`,
                         'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7'
                     },
                     anonymous: true
                 });
 
-                let responseText = initialPageResponse.responseText;
-
-                const isRegionBlocked = responseText.includes('Данный товар недоступен в вашем регионе')
-                                     || responseText.includes('is not available in your country')
-                                     || responseText.includes('Этот центр сообщества недоступен в вашем регионе')
-                                     || responseText.includes('This Community Hub is not available in your region');
-
-
-                if (isRegionBlocked) {
-                    console.log(`[U.S.E.] Регион ${regionCode.toUpperCase()} заблокирован для ${gamePageUrl.pathname}. Пробуем следующий.`);
+                const check = isValidUnlockedResponse(pageResponse, gamePageUrl);
+                if (!check.ok) {
+                    console.log(`[U.S.E.] Регион ${regionCode.toUpperCase()} не подошёл для ${gamePageUrl.pathname} (причина: ${check.reason}). Пробуем следующий.`);
                     continue;
                 }
 
-                if (responseText.includes('agegate_birthday_selector')) {
-                    statusElement.textContent = `Регион [${regionCode.toUpperCase()}] успешен. Обход возрастного ограничения...`;
-
-                    const finalPageResponse = await makeGMRequest({
-                        method: "GET",
-                        url: gamePageUrl.href,
-                        headers: {
-                            'Cookie': `${baseCookies} ${countryCookie} ${ageBypassCookies}`,
-                            'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7'
-                        },
-                        anonymous: true
-                    });
-
-                    if (finalPageResponse.responseText.includes('agegate_birthday_selector')) {
-                        console.error(`[U.S.E.] Не удалось обойти возрастное ограничение в регионе ${regionCode.toUpperCase()}.`);
-                        continue;
-                    }
-                    responseText = finalPageResponse.responseText;
-                }
-
                 statusElement.textContent = `Успешно! Загрузка страницы из региона [${regionCode.toUpperCase()}]...`;
-                injectPageAndRunModules(responseText);
+                injectPageAndRunModules(pageResponse.responseText);
                 success = true;
                 return;
 
@@ -466,6 +657,7 @@
         .page_top_area { overflow-y: visible !important; }
     `);
     addIncognitoButton();
+    initFallbackCarouselIfNeeded();
     const scriptsConfig = {
         // Основные скрипты
         gamePage: true, // Скрипт для страницы игры (индикаторы о наличии русского перевода; получение дополнительных обзоров) | https://store.steampowered.com/app/*
@@ -649,7 +841,7 @@
                 <img src="https://i.imgur.com/xqwaWXZ.png" alt="Пример Агрегатора 1" style="max-width: 90%; height: auto; margin-top: 10px; display: block; margin-left: auto; margin-right: auto; border: 1px solid #333;">
                 <br><p><strong>Возможности окна агрегатора:</strong></p>
                 <ul>
-                    <li>Отображение предложений из магазинов: SteamBuy, Playo, SteamPay, Gabestore, GamersBase, Igromagaz, GamesForFarm, Gamazavr, GameRay, KupiKod, KeysForGamers, Zaka-zaka, Buka, GGSEL, Plati.Market, Rushbe и текущей страницы Steam.</li>
+                    <li>Отображение предложений из магазинов: SteamBuy, Playo, SteamPay, Gabestore, GamersBase, GamesForFarm, Gamazavr, GameRay, KupiKod, KeysForGamers, Zaka-zaka, Buka, GGSEL, Plati.Market, МТС Fog Play и текущей страницы Steam.</li>
                     <li>Сохранение всех настроек фильтров, сортировки и списка исключений между сессиями.</li>
                     <li>
                         <strong>Выбор издания для поиска:</strong> Кнопка редактирования запроса (✎) открывает окно, где можно выбрать конкретное издание или DLC для поиска. Это позволяет находить цены на определённую версию игры, отсекая лишнее. Вы также можете вручную скорректировать название, если считаете, что оно слишком длинное или содержит спецсимволы, мешающие поиску.
@@ -1461,8 +1653,6 @@
                 <div class="use-auth-socials">
                     <a href="https://t.me/Egarchik" target="_blank" class="use-social-btn">✈️ Telegram</a>
                     <a href="https://steamcommunity.com/id/0wn3df1x/" target="_blank" class="use-social-btn">⚙️ Steam</a>
-                    <a href="mailto:egarchik@tmail.ae" class="use-social-btn">📧 Web2 Email</a>
-                    <a href="mailto:egarchik@tmail.ton" class="use-social-btn">💎 Web3 Email</a>
                 </div>
 
                 <div class="use-auth-wallet">
@@ -3035,27 +3225,61 @@
                 });
             }
 
-            function renderReviewsHTML(reviews) {
-                if (!reviews || reviews.length === 0) return '';
-                let html = '';
+            function renderReviewsFragment(reviews) {
+                const frag = document.createDocumentFragment();
+                if (!reviews || reviews.length === 0) return frag;
+
                 reviews.forEach(r => {
                     const isPositive = r.voted_up ? "👍 Рекомендую" : "👎 Не рекомендую";
                     const color = r.voted_up ? "#66c0f4" : "#a34c25";
-                    const hours = (r.author.playtime_at_review / 60).toFixed(1);
+                    const hours = ((r.author?.playtime_at_review || 0) / 60).toFixed(1);
                     const date = new Date(r.timestamp_created * 1000).toLocaleDateString('ru-RU');
-                    const reviewText = r.review.replace(/\n/g, '<br>');
 
-                    html += `
-                        <div class="review_box" style="padding: 12px; margin-bottom: 12px;">
-                            <div class="title" style="color: ${color}; font-size: 16px; font-weight: normal; margin-bottom: 8px;">${isPositive}</div>
-                            <div class="hours" style="margin-bottom: 8px;">В игре: ${hours} ч.</div>
-                            <div class="content" style="font-size: 13px; line-height: 17px; margin-bottom: 8px; word-wrap: break-word;">${reviewText}</div>
-                            <div class="posted" style="margin-bottom: 4px;">Опубликовано: ${date}</div>
-                            <div class="found_helpful">Полезно: ${r.votes_up} | Смешно: ${r.votes_funny}</div>
-                        </div>
-                    `;
+                    const box = document.createElement('div');
+                    box.className = 'review_box';
+                    box.style.cssText = 'padding: 12px; margin-bottom: 12px;';
+
+                    const titleEl = document.createElement('div');
+                    titleEl.className = 'title';
+                    titleEl.style.cssText = `color: ${color}; font-size: 16px; font-weight: normal; margin-bottom: 8px;`;
+                    titleEl.textContent = isPositive;
+
+                    const hoursEl = document.createElement('div');
+                    hoursEl.className = 'hours';
+                    hoursEl.style.marginBottom = '8px';
+                    hoursEl.textContent = `В игре: ${hours} ч.`;
+
+                    const contentEl = document.createElement('div');
+                    contentEl.className = 'content';
+                    contentEl.style.cssText = 'font-size: 13px; line-height: 17px; margin-bottom: 8px; word-wrap: break-word; white-space: pre-wrap;';
+                    contentEl.textContent = r.review || '';
+
+                    const postedEl = document.createElement('div');
+                    postedEl.className = 'posted';
+                    postedEl.style.marginBottom = '4px';
+                    postedEl.textContent = `Опубликовано: ${date}`;
+
+                    const helpfulEl = document.createElement('div');
+                    helpfulEl.className = 'found_helpful';
+                    helpfulEl.textContent = `Полезно: ${r.votes_up ?? 0} | Смешно: ${r.votes_funny ?? 0}`;
+
+                    box.append(titleEl, hoursEl, contentEl, postedEl, helpfulEl);
+                    frag.appendChild(box);
                 });
-                return html;
+
+                return frag;
+            }
+
+            function closeRussianReviewsModal() {
+                const modal = document.getElementById('russianReviewsModal');
+                if (modal) {
+                    modal.style.display = 'none';
+                    if (modal._escHandler) {
+                        document.removeEventListener('keydown', modal._escHandler);
+                        delete modal._escHandler;
+                    }
+                }
+                document.body.style.overflow = '';
             }
 
             function openRussianReviewsModal() {
@@ -3080,7 +3304,7 @@
                         `;
                     document.body.appendChild(modal);
 
-                    modal.querySelector('.ofxclose').addEventListener('click', () => modal.style.display = 'none');
+                    modal.querySelector('.ofxclose').addEventListener('click', closeRussianReviewsModal);
 
                     const btnAll = modal.querySelector('#filter-all');
                     const btnRecent = modal.querySelector('#filter-recent');
@@ -3090,7 +3314,7 @@
                         btnAll.style.color = '#1b2838';
                         btnRecent.style.background = '#2a3f5a';
                         btnRecent.style.color = '#67c1f5';
-                        modal.querySelector('#reviews-container').innerHTML = 'Загрузка...';
+                        modal.querySelector('#reviews-container').textContent = 'Загрузка...';
                         loadRussianReviews(modal, 'all');
                     });
 
@@ -3099,7 +3323,7 @@
                         btnRecent.style.color = '#1b2838';
                         btnAll.style.background = '#2a3f5a';
                         btnAll.style.color = '#67c1f5';
-                        modal.querySelector('#reviews-container').innerHTML = 'Загрузка...';
+                        modal.querySelector('#reviews-container').textContent = 'Загрузка...';
                         loadRussianReviews(modal, 'recent');
                     });
 
@@ -3107,12 +3331,22 @@
 
                     modal.addEventListener('click', (event) => {
                         if (event.target === modal) {
-                            modal.style.display = 'none';
+                            closeRussianReviewsModal();
                         }
                     });
                 }
 
+                if (!modal._escHandler) {
+                    modal._escHandler = (event) => {
+                        if (event.key === 'Escape') {
+                            closeRussianReviewsModal();
+                        }
+                    };
+                    document.addEventListener('keydown', modal._escHandler);
+                }
+
                 modal.style.display = 'block';
+                document.body.style.overflow = 'hidden';
 
                 const btnAll = modal.querySelector('#filter-all');
                 const btnRecent = modal.querySelector('#filter-recent');
@@ -3141,7 +3375,13 @@
 
                 fetchRussianReviewsAPI(appidGlobal, filter, currentReviewCursor, function(reviews, nextCursor, error) {
                     if (error) {
-                        if (!isLoadMore) container.innerHTML = `<p style="color: #ff6961; text-align: center;">${error}</p>`;
+                        if (!isLoadMore) {
+                            container.innerHTML = '';
+                            const errP = document.createElement('p');
+                            errP.style.cssText = 'color: #ff6961; text-align: center;';
+                            errP.textContent = error;
+                            container.appendChild(errP);
+                        }
                         if (loadMoreBtn) {
                             loadMoreBtn.textContent = 'Ошибка загрузки';
                             setTimeout(() => { loadMoreBtn.textContent = 'Загрузить ещё'; loadMoreBtn.disabled = false; }, 2000);
@@ -3149,23 +3389,25 @@
                         return;
                     }
 
-                    if (reviews.length === 0 && !isLoadMore) {
+                    if (!reviews || (reviews.length === 0 && !isLoadMore)) {
                         container.innerHTML = '<p style="color: #8f98a0; text-align: center; padding: 20px;">Нет обзоров.</p>';
                         if (loadMoreBtn) loadMoreBtn.style.display = 'none';
                         return;
                     }
 
-                    const html = renderReviewsHTML(reviews);
+                    const fragment = renderReviewsFragment(reviews);
 
                     if (isLoadMore) {
-                        container.insertAdjacentHTML('beforeend', html);
+                        container.appendChild(fragment);
                     } else {
-                        container.innerHTML = html;
+                        container.innerHTML = '';
+                        container.appendChild(fragment);
                     }
 
+                    const prevCursor = currentReviewCursor;
                     currentReviewCursor = nextCursor;
 
-                    if (reviews.length < 20 || !nextCursor) {
+                    if (reviews.length === 0 || !nextCursor || nextCursor === prevCursor) {
                         if (loadMoreBtn) loadMoreBtn.style.display = 'none';
                     } else {
                         if (loadMoreBtn) {
@@ -3198,6 +3440,16 @@
                     modal = createGlobalReviewsModalStructure();
                     document.body.appendChild(modal);
                 }
+
+                if (!modal._escHandler) {
+                    modal._escHandler = (event) => {
+                        if (event.key === "Escape") {
+                            closeGlobalReviewsModal();
+                        }
+                    };
+                    document.addEventListener('keydown', modal._escHandler);
+                }
+
                 const tableBody = document.getElementById('global-reviews-table-body');
                 const noReviewsInfo = document.getElementById('global-reviews-no-reviews-info');
                 const collectBtn = document.getElementById('global-reviews-collect-btn');
@@ -3209,8 +3461,6 @@
                 }
                 if (noReviewsInfo) {
                     noReviewsInfo.textContent = '';
-                } else {
-                    console.error("Element with ID 'global-reviews-no-reviews-info' not found during reset!");
                 }
                 if (collectBtn) {
                     collectBtn.disabled = false;
@@ -3228,12 +3478,7 @@
                     globalReviewsChart = null;
                 }
 
-                const modalElement = document.getElementById('globalReviewsModal');
-                if (modalElement) {
-                    modalElement.style.display = 'block';
-                } else {
-                    console.error("Modal element #globalReviewsModal not found when trying to display!");
-                }
+                modal.style.display = 'block';
                 document.body.style.overflow = 'hidden';
             }
 
@@ -3672,37 +3917,48 @@
                 }
             }
 
-            function getLanguageColor(index) {
-                const colors = [
-                    '#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b',
-                    '#e377c2', '#7f7f7f', '#bcbd22', '#17becf', '#aec7e8', '#ffbb78',
-                    '#98df8a', '#ff9896', '#c5b0d5', '#c49c94', '#f7b6d2', '#c7c7c7',
-                    '#dbdb8d', '#9edae5'
-                ];
-                return colors[index % colors.length];
-            }
-
             function main() {
                 addStyles();
                 addRussianIndicators();
                 addLoadButton();
             }
 
-            const observer = new MutationObserver((mutations, obs) => {
-                const reviewsContainer = document.querySelector('.user_reviews');
+            let isInitialized = false;
+
+            function tryInit() {
+                if (isInitialized) return true;
                 const headerImage = document.querySelector('#gameHeaderImageCtn');
+                const reviewsContainer = document.querySelector('.user_reviews');
                 const langTable = document.querySelector('#languageTable');
 
-                if (headerImage) {
+                if (headerImage && (reviewsContainer || langTable || document.readyState !== 'loading')) {
+                    isInitialized = true;
                     main();
-                    obs.disconnect();
+                    return true;
                 }
-            });
+                return false;
+            }
 
-            observer.observe(document.body, {
-                childList: true,
-                subtree: true
-            });
+            if (!tryInit()) {
+                const observer = new MutationObserver((mutations, obs) => {
+                    if (tryInit()) {
+                        obs.disconnect();
+                    }
+                });
+
+                observer.observe(document.body, {
+                    childList: true,
+                    subtree: true
+                });
+
+                setTimeout(() => {
+                    observer.disconnect();
+                    if (!isInitialized && document.querySelector('#gameHeaderImageCtn')) {
+                        isInitialized = true;
+                        main();
+                    }
+                }, 10000);
+            }
 
         })();
     }
@@ -4530,45 +4786,42 @@ if (headerCtn) {
             const appIdMatch = unsafeWindow.location.pathname.match(/\/app\/(\d+)/);
             if (!appIdMatch) return;
             const appId = appIdMatch[1];
-            const gameName = document.querySelector('#appHubAppName')?.textContent.trim() || 'этой игры';
 
-            async function fetchAndParseAllFriendsData(appId) {
-                const url = `https://steamcommunity.com/my/friendsthatplay/${appId}`;
-                const results = {
-                    recent: {
-                        count: 0,
-                        blocks: []
-                    },
-                    ever: {
-                        count: 0,
-                        blocks: []
-                    },
-                    own: {
-                        count: 0,
-                        blocks: []
-                    },
-                    wishlist: {
-                        count: 0,
-                        blocks: []
-                    }
-                };
+            let cachedFriendsDocPromise = null;
 
-                try {
-                    const response = await new Promise((resolve, reject) => {
+            function getFriendsPageDoc(targetAppId) {
+                if (!cachedFriendsDocPromise) {
+                    cachedFriendsDocPromise = new Promise((resolve, reject) => {
                         GM_xmlhttpRequest({
                             method: "GET",
-                            url: url,
+                            url: `https://steamcommunity.com/my/friendsthatplay/${targetAppId}`,
                             timeout: 15000,
-                            onload: resolve,
+                            onload: (response) => {
+                                if (response.status !== 200) {
+                                    reject(new Error(`HTTP Status ${response.status}`));
+                                    return;
+                                }
+                                const parser = new DOMParser();
+                                resolve(parser.parseFromString(response.responseText, 'text/html'));
+                            },
                             onerror: reject,
                             ontimeout: () => reject(new Error('Timeout'))
                         });
                     });
+                }
+                return cachedFriendsDocPromise;
+            }
 
-                    if (response.status !== 200) throw new Error(`HTTP Status ${response.status}`);
+            async function fetchAndParseAllFriendsData(targetAppId) {
+                const results = {
+                    recent: { count: 0, blocks: [] },
+                    ever: { count: 0, blocks: [] },
+                    own: { count: 0, blocks: [] },
+                    wishlist: { count: 0, blocks: [] }
+                };
 
-                    const parser = new DOMParser();
-                    const doc = parser.parseFromString(response.responseText, 'text/html');
+                try {
+                    const doc = await getFriendsPageDoc(targetAppId);
                     const allHeaders = doc.querySelectorAll('.mainSectionHeader.friendListSectionHeader');
 
                     const keywords = {
@@ -4596,6 +4849,7 @@ if (headerCtn) {
                     });
                     return results;
                 } catch (error) {
+                    console.warn('[U.S.E. Friends] Не удалось загрузить данные о друзьях:', error);
                     return results;
                 }
             }
@@ -4607,7 +4861,9 @@ if (headerCtn) {
                     const profileLink = block.querySelector('a.friendBlockLinkOverlay')?.href;
                     const miniprofile = block.dataset.miniprofile;
                     const avatarImgSrc = block.querySelector('.playerAvatar img')?.src;
-                    const statusClass = block.classList.contains('in-game') ? 'friend_status_in-game' : (block.classList.contains('online') ? 'friend_status_online' : 'friend_status_offline');
+                    const statusClass = block.classList.contains('in-game')
+                        ? 'friend_status_in-game'
+                        : (block.classList.contains('online') ? 'friend_status_online' : 'friend_status_offline');
                     if (!profileLink || !miniprofile || !avatarImgSrc) return;
 
                     const link = document.createElement('a');
@@ -4630,14 +4886,18 @@ if (headerCtn) {
                 return grid;
             }
 
-            async function createFriendsInfoBlock() {
+            async function createFriendsInfoBlock(existingEmptyBlock = null) {
                 const targetContainer = document.querySelector('.rightcol.game_meta_data');
                 if (!targetContainer) return;
 
-                const friendsBlock = document.createElement('div');
+                const friendsBlock = existingEmptyBlock || document.createElement('div');
                 friendsBlock.className = 'block responsive_apppage_details_right recommendation_reasons';
+                friendsBlock.style.display = 'block';
                 friendsBlock.innerHTML = `<p class="reason info" style="text-align:center;">Загрузка данных о друзьях (U.S.E.)...</p>`;
-                targetContainer.prepend(friendsBlock);
+
+                if (!existingEmptyBlock) {
+                    targetContainer.prepend(friendsBlock);
+                }
 
                 const data = await fetchAndParseAllFriendsData(appId);
 
@@ -4677,12 +4937,22 @@ if (headerCtn) {
                     finalHTML += buildAvatarGrid(data.wishlist.blocks).outerHTML + '<hr>';
                 }
 
-                friendsBlock.innerHTML = finalHTML.length > 0 ? finalHTML.replace(/<hr>$/, '') : `<p class="reason info">Нет данных о действиях друзей с этой игрой.</p>`;
+                friendsBlock.innerHTML = finalHTML.length > 0
+                    ? finalHTML.replace(/<hr>$/, '')
+                    : `<p class="reason info">Нет данных о действиях друзей с этой игрой.</p>`;
             }
 
             const recommendationBlock = document.querySelector('.recommendation_reasons');
+            const isIncognito = Boolean(unsafeWindow.IS_USE_INCOGNITO || window.IS_USE_INCOGNITO);
+            const hasNativeFriendsData = recommendationBlock && (
+                recommendationBlock.querySelector('.friend_blocks_grid') ||
+                recommendationBlock.innerText.trim().length > 0
+            );
+
             if (!recommendationBlock) {
                 await createFriendsInfoBlock();
+            } else if (isIncognito || !hasNativeFriendsData) {
+                await createFriendsInfoBlock(recommendationBlock);
             }
 
             const headerCtn = document.querySelector('#gameHeaderImageCtn');
@@ -4751,6 +5021,7 @@ if (headerCtn) {
                             const friendsData = await loadFriendsDataForStats();
                             const achievementsData = await loadAchievementsDataForStats();
                             content.innerHTML = '';
+
                             const friendsTitle = document.createElement('div');
                             friendsTitle.style.fontSize = '12px';
                             friendsTitle.style.fontWeight = 'bold';
@@ -4758,22 +5029,38 @@ if (headerCtn) {
                             friendsTitle.style.marginBottom = '5px';
                             friendsTitle.textContent = 'ВРЕМЯ ДРУЗЕЙ';
                             content.appendChild(friendsTitle);
+
                             if (friendsData.length > 0) {
                                 const maxHours = Math.max(...friendsData.map(f => f.hours));
                                 const minHours = Math.min(...friendsData.map(f => f.hours));
                                 const avgHours = friendsData.reduce((sum, f) => sum + f.hours, 0) / friendsData.length;
                                 const maxPlayers = friendsData.filter(f => f.hours === maxHours);
+
                                 const maxEl = document.createElement('div');
                                 maxEl.style.marginBottom = '4px';
                                 maxEl.innerHTML = `<span style="color: #67c1f5;">Макс:</span> ${maxHours.toFixed(1)} ч.`;
                                 if (maxPlayers.length > 0) {
-                                    maxEl.innerHTML += ` (${maxPlayers.map(p => `<a href="${p.profile}" target="_blank" style="color: #c6d4df; text-decoration: none;">${p.name}</a>`).join(', ')})`;
+                                    maxEl.appendChild(document.createTextNode(' ('));
+                                    maxPlayers.forEach((p, idx) => {
+                                        if (idx > 0) maxEl.appendChild(document.createTextNode(', '));
+                                        const a = document.createElement('a');
+                                        a.href = p.profile;
+                                        a.target = '_blank';
+                                        a.rel = 'noopener noreferrer';
+                                        a.style.cssText = 'color: #c6d4df; text-decoration: none;';
+                                        a.textContent = p.name;
+                                        maxEl.appendChild(a);
+                                    });
+                                    maxEl.appendChild(document.createTextNode(')'));
                                 }
+
                                 const avgEl = document.createElement('div');
                                 avgEl.style.marginBottom = '4px';
                                 avgEl.innerHTML = `<span style="color: #67c1f5;">Среднее:</span> ${avgHours.toFixed(1)} ч. (${friendsData.length} чел.)`;
+
                                 const minEl = document.createElement('div');
                                 minEl.innerHTML = `<span style="color: #67c1f5;">Минимальное:</span> ${minHours.toFixed(1)} ч.`;
+
                                 content.append(maxEl, avgEl, minEl);
                             } else {
                                 const noData = document.createElement('div');
@@ -4781,6 +5068,7 @@ if (headerCtn) {
                                 noData.style.marginBottom = '12px';
                                 content.appendChild(noData);
                             }
+
                             const achTitle = document.createElement('div');
                             achTitle.style.fontSize = '12px';
                             achTitle.style.fontWeight = 'bold';
@@ -4788,12 +5076,15 @@ if (headerCtn) {
                             achTitle.style.margin = '16px 0 5px 0';
                             achTitle.textContent = 'ГЛОБАЛЬНЫЕ ДОСТИЖЕНИЯ';
                             content.appendChild(achTitle);
+
                             if (achievementsData.hasAchievements) {
                                 const platinumEl = document.createElement('div');
                                 platinumEl.style.marginBottom = '4px';
                                 platinumEl.innerHTML = `<span style="color: #67c1f5;">Платина:</span> ${achievementsData.platinumPercent}%`;
+
                                 const averageEl = document.createElement('div');
                                 averageEl.innerHTML = `<span style="color: #67c1f5;">Средний прогресс:</span> ${achievementsData.averageAdjustedPercent}%`;
+
                                 content.append(platinumEl, averageEl);
                             } else {
                                 const noAch = document.createElement('div');
@@ -4801,6 +5092,7 @@ if (headerCtn) {
                                 noAch.style.marginBottom = '12px';
                                 content.appendChild(noAch);
                             }
+
                             statsBlock.style.height = `${content.scrollHeight + 38}px`;
                         } catch (error) {
                             content.textContent = 'Ошибка загрузки';
@@ -4816,24 +5108,13 @@ if (headerCtn) {
                 };
 
                 async function loadFriendsDataForStats() {
-                    const friendsUrl = `https://steamcommunity.com/my/friendsthatplay/${appId}`;
                     try {
-                        const response = await new Promise((resolve, reject) => {
-                            GM_xmlhttpRequest({
-                                method: "GET",
-                                url: friendsUrl,
-                                onload: resolve,
-                                onerror: reject,
-                                timeout: 5000
-                            });
-                        });
-                        const parser = new DOMParser();
-                        const doc = parser.parseFromString(response.responseText, 'text/html');
+                        const doc = await getFriendsPageDoc(appId);
                         const playedBlocks = [];
                         const headers = doc.querySelectorAll('.mainSectionHeader.friendListSectionHeader');
                         const playedKeywords = ['последние 2 недели', 'in the last 2 weeks', 'когда-либо игравшие', 'previously'];
                         headers.forEach(header => {
-                            const headerText = header.textContent;
+                            const headerText = header.textContent.toLowerCase();
                             if (playedKeywords.some(keyword => headerText.includes(keyword))) {
                                 const container = header.nextElementSibling;
                                 if (container && container.matches('.profile_friends')) {
@@ -4915,6 +5196,7 @@ if (headerCtn) {
                         };
                     }
                 }
+
                 title.addEventListener('click', toggleBlock);
                 triangle.addEventListener('click', toggleBlock);
                 headerCtn.appendChild(statsBlock);
@@ -6223,7 +6505,8 @@ if (headerCtn) {
             const CAESAR_VISIBLE_ELEMENTS_SELECTOR = "a.search_result_row[data-ds-appid]";
             const NAPOLEON_HOVER_ELEMENT_SELECTOR = "a.search_result_row";
 
-            let GENghis_collectedAppIds = new Set();
+            let fetchedGameDataCache = new Map();
+            let pendingAppIds = new Set();
             let ATTILA_tooltip = null;
             let SALADIN_hoverTimer = null;
             let TAMERLAN_hideTimer = null;
@@ -6353,10 +6636,13 @@ if (headerCtn) {
             }
 
             function fetchGameData(appIds) {
+                const idsArray = Array.from(appIds);
+                if (idsArray.length === 0) return;
+
+                idsArray.forEach(id => pendingAppIds.add(String(id)));
+
                 const inputJson = {
-                    ids: Array.from(appIds).map(appid => ({
-                        appid
-                    })),
+                    ids: idsArray.map(appid => ({ appid })),
                     context: {
                         language: "russian",
                         country_code: "US",
@@ -6374,7 +6660,6 @@ if (headerCtn) {
                         include_reviews: true,
                         include_basic_info: true,
                         include_supported_languages: true,
-                        include_full_description: true,
                         include_included_items: true,
                         included_item_data_request: {
                             include_assets: true,
@@ -6388,7 +6673,6 @@ if (headerCtn) {
                             include_reviews: true,
                             include_basic_info: true,
                             include_supported_languages: true,
-                            include_full_description: true,
                             include_included_items: true,
                             include_assets_without_overrides: true,
                             apply_user_filters: false,
@@ -6404,19 +6688,48 @@ if (headerCtn) {
                     method: "GET",
                     url: `${ALEXANDER_API_URL}?input_json=${encodeURIComponent(JSON.stringify(inputJson))}`,
                     onload: function(response) {
-                        const data = JSON.parse(response.responseText);
-                        processGameData(data);
+                        idsArray.forEach(id => pendingAppIds.delete(String(id)));
+                        if (response.status !== 200) return;
+                        try {
+                            const data = JSON.parse(response.responseText);
+                            processGameData(data);
+                        } catch (e) {
+                            console.error('[U.S.E. Catalog] Ошибка разбора ответа API:', e);
+                        }
+                    },
+                    onerror: function() {
+                        idsArray.forEach(id => pendingAppIds.delete(String(id)));
+                    },
+                    ontimeout: function() {
+                        idsArray.forEach(id => pendingAppIds.delete(String(id)));
                     }
                 });
             }
 
+            function hydrateGameElement(gameElement, gameData, ownedApps, dlcFilterActive) {
+                if (!gameElement || !gameData) return;
+
+                gameElement.dataset.gameInfo = JSON.stringify(gameData);
+
+                if (gameData.type === 4 && gameData.parent_appid && ownedApps.includes(gameData.parent_appid)) {
+                    gameElement.classList.add('es_highlighted_dlcforya');
+                }
+
+                applyRussianLanguageFilter(gameElement);
+
+                if (dlcFilterActive) {
+                    applyDlcFilter(gameElement, true);
+                }
+            }
+
             async function processGameData(data) {
                 const ownedApps = await fetchOwnedApps();
-                const items = data.response.store_items;
+                const items = data?.response?.store_items || [];
                 const dlcFilterActive = document.querySelector('[data-param="your_dlc"] .tab_filter_control')?.classList.contains('checked');
 
                 items.forEach(item => {
                     const appId = item.id;
+                    const appIdStr = String(appId);
 
                     orb_State.collectedApps.set(appId, {
                         reviews: item.reviews?.summary_filtered?.review_count || 0,
@@ -6424,36 +6737,29 @@ if (headerCtn) {
                         fetched: true
                     });
 
-                    const gameElement = document.querySelector(`a.search_result_row[data-ds-appid="${appId}"]`);
+                    const gameData = {
+                        is_early_access: item.is_early_access,
+                        has_original_release_date: !!(item.release?.original_release_date || item.release?.original_steam_release_date),
+                        review_count: item.reviews?.summary_filtered?.review_count,
+                        percent_positive: item.reviews?.summary_filtered?.percent_positive,
+                        short_description: item.basic_info?.short_description,
+                        publishers: item.basic_info?.publishers?.map(p => p.name).join(", "),
+                        developers: item.basic_info?.developers?.map(d => d.name).join(", "),
+                        franchises: item.basic_info?.franchises?.map(f => f.name).join(", "),
+                        tagids: item.tagids || [],
+                        language_support_russian: item.supported_languages?.find(lang => lang.elanguage === 8),
+                        language_support_english: item.supported_languages?.find(lang => lang.elanguage === 0),
+                        type: item.type,
+                        parent_appid: item.related_items?.parent_appid,
+                        has_demo: !!(item.related_items?.demo_appid || item.related_items?.demos || item.related_items?.standalone_demos || item.related_items?.standalone_demo_appid),
+                        has_playtest: !!(item.related_items?.playtests)
+                    };
+
+                    fetchedGameDataCache.set(appIdStr, gameData);
+
+                    const gameElement = document.querySelector(`a.search_result_row[data-ds-appid="${appIdStr}"]`);
                     if (gameElement) {
-                        const gameData = {
-                            is_early_access: item.is_early_access,
-                            has_original_release_date: !!(item.release?.original_release_date || item.release?.original_steam_release_date),
-                            review_count: item.reviews?.summary_filtered?.review_count,
-                            percent_positive: item.reviews?.summary_filtered?.percent_positive,
-                            short_description: item.basic_info?.short_description,
-                            publishers: item.basic_info?.publishers?.map(p => p.name).join(", "),
-                            developers: item.basic_info?.developers?.map(d => d.name).join(", "),
-                            franchises: item.basic_info?.franchises?.map(f => f.name).join(", "),
-                            tagids: item.tagids || [],
-                            language_support_russian: item.supported_languages?.find(lang => lang.elanguage === 8),
-                            language_support_english: item.supported_languages?.find(lang => lang.elanguage === 0),
-                            type: item.type,
-                            parent_appid: item.related_items?.parent_appid,
-                            has_demo: !!(item.related_items?.demo_appid || item.related_items?.demos || item.related_items?.standalone_demos || item.related_items?.standalone_demo_appid),
-                            has_playtest: !!(item.related_items?.playtests)
-                        };
-
-                        gameElement.dataset.gameInfo = JSON.stringify(gameData);
-                        applyRussianLanguageFilter(gameElement);
-
-                        if (item.type === 4 && item.related_items?.parent_appid && ownedApps.includes(item.related_items.parent_appid)) {
-                            gameElement.classList.add('es_highlighted_dlcforya');
-                        }
-
-                        if (dlcFilterActive) {
-                            applyDlcFilter(gameElement, true);
-                        }
+                        hydrateGameElement(gameElement, gameData, ownedApps, dlcFilterActive);
                     }
                 });
 
@@ -6461,17 +6767,32 @@ if (headerCtn) {
                 if (typeof updateMatchingCount === 'function') updateMatchingCount();
             }
 
-            function collectAndFetchAppIds() {
+            async function collectAndFetchAppIds() {
                 const visibleElements = document.querySelectorAll(CAESAR_VISIBLE_ELEMENTS_SELECTOR);
                 const newAppIds = new Set();
+                let hydratedFromCacheCount = 0;
+
+                const ownedApps = await fetchOwnedApps();
+                const dlcFilterActive = document.querySelector('[data-param="your_dlc"] .tab_filter_control')?.classList.contains('checked');
 
                 visibleElements.forEach(element => {
-                    const appId = element.dataset.dsAppid;
-                    if (!GENghis_collectedAppIds.has(appId)) {
-                        newAppIds.add(parseInt(appId, 10));
-                        GENghis_collectedAppIds.add(appId);
+                    const appIdStr = element.dataset.dsAppid;
+                    if (!appIdStr) return;
+
+                    if (fetchedGameDataCache.has(appIdStr)) {
+                        if (!element.dataset.gameInfo) {
+                            hydrateGameElement(element, fetchedGameDataCache.get(appIdStr), ownedApps, dlcFilterActive);
+                            hydratedFromCacheCount++;
+                        }
+                    } else if (!pendingAppIds.has(appIdStr)) {
+                        newAppIds.add(parseInt(appIdStr, 10));
                     }
                 });
+
+                if (hydratedFromCacheCount > 0) {
+                    if (typeof updateStatsUI === 'function') updateStatsUI();
+                    if (typeof updateMatchingCount === 'function') updateMatchingCount();
+                }
 
                 if (newAppIds.size > 0) {
                     fetchGameData(newAppIds);
@@ -8195,14 +8516,15 @@ if (headerCtn) {
             runNewsMigration();
 
             const HIDDEN_NEWS_GM_KEY = 'use_hiddenNewsData_v4';
-            const NEWS_ITEM_SELECTOR = '._398u23KF15gxmeH741ZSyL';
-            const NEWS_APP_AREA_SELECTOR = '._3-0KOhYVQX2zIP3z-jCAdu';
-            const NEWS_APP_NAME_SELECTOR = '._71phFKOzg8aQlBU1rCA2T';
-            const NEWS_LINK_SELECTOR = 'a.Focusable[href^="/news/app/"]';
-            const NEWS_TITLE_SELECTOR = '._1M8-Pa3b3WboayCgd5VBJT';
-            const NEWS_IMAGE_CONTAINER_SELECTOR = '._3HF9tOy_soo1B_odf1XArk';
-            const NEWS_IMAGE_CONTAINER_FALLBACK_SELECTOR = '._2A8sQ35o5MKE0P2B9C0bAn';
+            const NEWS_ITEM_SELECTOR = ':is(.gPGNIeRVWCQ-, ._398u23KF15gxmeH741ZSyL)';
+            const NEWS_APP_AREA_SELECTOR = '.Zlty4OIYdk8-, ._3-0KOhYVQX2zIP3z-jCAdu';
+            const NEWS_APP_NAME_SELECTOR = '.C2L2kTp8KYY-, ._71phFKOzg8aQlBU1rCA2T';
+            const NEWS_LINK_SELECTOR = 'a.Focusable[href*="/news/app/"]';
+            const NEWS_TITLE_SELECTOR = '.SlFMYJwWSU4-, ._1M8-Pa3b3WboayCgd5VBJT';
+            const NEWS_IMAGE_CONTAINER_SELECTOR = '.lSYF-snjG-M-, ._3HF9tOy_soo1B_odf1XArk';
+            const NEWS_IMAGE_CONTAINER_FALLBACK_SELECTOR = '.iogiG-p5PHg-, ._2A8sQ35o5MKE0P2B9C0bAn';
             let lastHiddenItems = [];
+            let undoTimeoutId = null;
 
             GM_addStyle(`
                 .use-newsfilter-checkbox-area {
@@ -8565,7 +8887,7 @@ if (headerCtn) {
             }
 
             function updateSelectedCount() {
-                const selectedItems = document.querySelectorAll(`${NEWS_ITEM_SELECTOR}.use-newsfilter-newsitem-selected`);
+                const selectedItems = document.querySelectorAll('.use-newsfilter-newsitem-selected');
                 const confirmButton = document.getElementById('use-newsfilter-confirm-hide-button');
                 if (confirmButton) {
                     confirmButton.disabled = selectedItems.length === 0;
@@ -8693,7 +9015,7 @@ if (headerCtn) {
             }
 
             function confirmAndHideSelectedNews() {
-                const selectedItems = document.querySelectorAll(`${NEWS_ITEM_SELECTOR}.use-newsfilter-newsitem-selected`);
+                const selectedItems = document.querySelectorAll('.use-newsfilter-newsitem-selected');
                 if (selectedItems.length === 0) return;
                 lastHiddenItems = [];
                 const itemsToHideDetails = [];
@@ -8736,7 +9058,8 @@ if (headerCtn) {
                 const undoButton = document.getElementById('use-newsfilter-undo-button');
                 if (undoButton && lastHiddenItems.length > 0) {
                     undoButton.style.display = 'block';
-                    setTimeout(() => {
+                    if (undoTimeoutId) clearTimeout(undoTimeoutId);
+                    undoTimeoutId = setTimeout(() => {
                         undoButton.style.display = 'none';
                     }, 6000);
                 }
@@ -8948,54 +9271,50 @@ if (headerCtn) {
             }
 
             function initNewsFilterEnhanced() {
-                applyInitialHide();
+                persistentlyHiddenItems = GM_getValue(HIDDEN_NEWS_GM_KEY, []);
                 addNewsCheckboxes(document.querySelectorAll(NEWS_ITEM_SELECTOR));
                 createControls();
+                updatePersistentHiddenCountDisplay();
                 updateSelectedCount();
             }
 
-            setTimeout(initNewsFilterEnhanced, 1500);
+            setTimeout(initNewsFilterEnhanced, 1000);
 
+            let observerTimeout = null;
             const newsObserver = new MutationObserver((mutations) => {
-                let processNewsItems = false;
+                let hasNewNodes = false;
                 for (const mutation of mutations) {
                     if (mutation.type === 'childList' && mutation.addedNodes.length > 0) {
                         for (const node of mutation.addedNodes) {
-                            if (node.nodeType === Node.ELEMENT_NODE) {
-                                processNewsItems = true;
+                            if (node.nodeType === Node.ELEMENT_NODE && !node.classList.contains('use-newsfilter-checkbox-area')) {
+                                hasNewNodes = true;
                                 break;
                             }
                         }
                     }
-                    if (processNewsItems) {
-                        break;
-                    }
+                    if (hasNewNodes) break;
                 }
-                if (processNewsItems) {
-                    setTimeout(() => {
-                        const allNewsItems = document.querySelectorAll(NEWS_ITEM_SELECTOR);
-                        addNewsCheckboxes(allNewsItems);
-                        applyInitialHide();
+                if (hasNewNodes) {
+                    if (observerTimeout) clearTimeout(observerTimeout);
+                    observerTimeout = setTimeout(() => {
+                        addNewsCheckboxes(document.querySelectorAll(NEWS_ITEM_SELECTOR));
                     }, 100);
                 }
             });
 
-            const newsFeedParentContainer = document.querySelector('div[class*="eventcalendar_EventBlockContainer"]');
-            if (newsFeedParentContainer) {
-                newsObserver.observe(newsFeedParentContainer, {
-                    childList: true,
-                    subtree: true
-                });
-            } else {
-                const observeBody = () => newsObserver.observe(document.body, {
-                    childList: true,
-                    subtree: true
-                });
-                if (document.readyState === "complete" || document.readyState === "interactive") {
-                    observeBody();
-                } else {
-                    window.addEventListener('DOMContentLoaded', observeBody);
+            const startObserving = () => {
+                if (document.body) {
+                    newsObserver.observe(document.body, {
+                        childList: true,
+                        subtree: true
+                    });
                 }
+            };
+
+            if (document.readyState === "complete" || document.readyState === "interactive") {
+                startObserving();
+            } else {
+                window.addEventListener('DOMContentLoaded', startObserving);
             }
         })();
     }
@@ -9218,7 +9537,7 @@ if (headerCtn) {
                         include_reviews: true,
                         include_basic_info: true,
                         include_supported_languages: true,
-                        include_full_description: true,
+                        include_full_description: false,
                         include_included_items: true,
                         included_item_data_request: {
                             include_assets: true,
@@ -9232,7 +9551,7 @@ if (headerCtn) {
                             include_reviews: true,
                             include_basic_info: true,
                             include_supported_languages: true,
-                            include_full_description: true,
+                            include_full_description: false,
                             include_included_items: true,
                             include_assets_without_overrides: true,
                             apply_user_filters: false,
@@ -10151,7 +10470,7 @@ if (headerCtn) {
                                             include_all_purchase_options: true, include_screenshots: true,
                                             include_trailers: true, include_ratings: true, include_tag_count: true,
                                             include_reviews: true, include_basic_info: true, include_supported_languages: true,
-                                            include_full_description: true, include_included_items: true,
+                                            include_full_description: false, include_included_items: true,
                                         }
                                     };
                                     const url = `https://api.steampowered.com/IStoreBrowseService/GetItems/v1?input_json=${encodeURIComponent(JSON.stringify(requestData))}`;
@@ -14766,13 +15085,13 @@ if (headerCtn) {
                         include_assets: true, include_release: true, include_platforms: true,
                         include_all_purchase_options: true, include_screenshots: true, include_trailers: true,
                         include_ratings: true, include_tag_count: true, include_reviews: true,
-                        include_basic_info: true, include_supported_languages: true, include_full_description: true,
+                        include_basic_info: true, include_supported_languages: true, include_full_description: false,
                         include_included_items: true,
                         included_item_data_request: {
                             include_assets: true, include_release: true, include_platforms: true,
                             include_all_purchase_options: true, include_screenshots: true, include_trailers: true,
                             include_ratings: true, include_tag_count: true, include_reviews: true,
-                            include_basic_info: true, include_supported_languages: true, include_full_description: true,
+                            include_basic_info: true, include_supported_languages: true, include_full_description: false,
                             include_included_items: true, include_assets_without_overrides: true, apply_user_filters: false, include_links: true
                         },
                         include_assets_without_overrides: true, apply_user_filters: false, include_links: true
@@ -15979,8 +16298,9 @@ if (headerCtn) {
 
             function sm_parsePercent(percentStr) {
                 if (!percentStr) return null;
-                const cleaned = String(percentStr).replace(/[^\d.]/g, '');
-                const percent = parseFloat(cleaned);
+                const match = String(percentStr).match(/(\d+(?:[.,]\d+)?)/);
+                if (!match) return null;
+                const percent = parseFloat(match[1].replace(',', '.'));
                 return isNaN(percent) ? null : percent;
             }
 
@@ -16144,9 +16464,15 @@ if (headerCtn) {
                 if (sm_exchangeRates[lowerBase] && Object.keys(sm_exchangeRates[lowerBase]).length > 0) {
                     return sm_exchangeRates[lowerBase];
                 }
+                if (!sm_fetchExchangeRates.promises) {
+                    sm_fetchExchangeRates.promises = {};
+                }
+                if (sm_fetchExchangeRates.promises[lowerBase]) {
+                    return sm_fetchExchangeRates.promises[lowerBase];
+                }
 
                 const apiUrl = `https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/${lowerBase}.json`;
-                return new Promise((resolve, reject) => {
+                sm_fetchExchangeRates.promises[lowerBase] = new Promise((resolve, reject) => {
                     GM_xmlhttpRequest({
                         method: "GET",
                         url: apiUrl,
@@ -16159,16 +16485,26 @@ if (headerCtn) {
                                     sm_exchangeRates[lowerBase] = rates;
                                     resolve(rates);
                                 } else {
+                                    delete sm_fetchExchangeRates.promises[lowerBase];
                                     reject(new Error(`Не найдены курсы для ${baseCurrency} в ответе API`));
                                 }
                             } else {
+                                delete sm_fetchExchangeRates.promises[lowerBase];
                                 reject(new Error(`Ошибка API валют: статус ${response.status}`));
                             }
                         },
-                        onerror: (error) => reject(new Error('Сетевая ошибка API валют')),
-                        ontimeout: () => reject(new Error('Таймаут запроса API валют'))
+                        onerror: () => {
+                            delete sm_fetchExchangeRates.promises[lowerBase];
+                            reject(new Error('Сетевая ошибка API валют'));
+                        },
+                        ontimeout: () => {
+                            delete sm_fetchExchangeRates.promises[lowerBase];
+                            reject(new Error('Таймаут запроса API валют'));
+                        }
                     });
                 });
+
+                return sm_fetchExchangeRates.promises[lowerBase];
             }
 
             // --- Создание UI SalesMaster ---
@@ -16325,7 +16661,7 @@ if (headerCtn) {
                 sm_searchBtn.id = 'salesMasterSearchGoBtn';
                 sm_searchBtn.className = 'salesMasterBtn';
                 sm_searchBtn.title = 'Запросить цены с магазинов';
-                sm_searchBtn.onclick = sm_triggerSearch;
+                sm_searchBtn.onclick = () => sm_triggerSearch(false, true);
                 header.appendChild(sm_searchBtn);
 
                 const headerStatusDiv = document.createElement('div');
@@ -16535,6 +16871,7 @@ if (headerCtn) {
                         const importModal = document.getElementById('smImportModal');
                         const editQueryModal = document.getElementById('smEditQueryModal');
                         const igmModal = document.getElementById('smIgmSubscriptionModal');
+                        const igmAuthModal = document.getElementById('smIgmAuthModal');
                         const usdConfirmModal = document.getElementById('smUsdConfirmDialog');
                         const overwriteModal = document.getElementById('smOverwriteConfirmModal');
 
@@ -16543,6 +16880,7 @@ if (headerCtn) {
                         else if (importModal) { importModal.remove(); }
                         else if (editQueryModal) { editQueryModal.remove(); }
                         else if (igmModal) { igmModal.remove(); }
+                        else if (igmAuthModal) { igmAuthModal.remove(); }
                         else if (usdConfirmModal) { usdConfirmModal.remove(); }
                         else if (overwriteModal) { overwriteModal.remove(); }
                         else { sm_hideModal(); }
@@ -16640,11 +16978,20 @@ if (headerCtn) {
                 sm_storeModules.filter(store => store && store.id).forEach(store => {
                     const checkboxContainer = sm_filterStoreCheckboxesContainer.querySelector(`#smStoreFilter-${store.id}`)?.closest('.smFilterCheckbox');
                     if (checkboxContainer) {
-                        const storeStatus = sm_stores[store.id]?.status;
+                        const storeInfo = sm_stores[store.id];
+                        const storeStatus = storeInfo?.status;
                         if (storeStatus === 'error') {
                             checkboxContainer.classList.add('sm-store-error');
                         } else {
                             checkboxContainer.classList.remove('sm-store-error');
+                        }
+
+                        if (store.id === 'igmgg') {
+                            const warningBtn = document.getElementById('smIgmWarningBtn');
+                            if (warningBtn) {
+                                const is403 = storeStatus === 'error' && (storeInfo?.statusCode === 403 || String(storeInfo?.error).includes('403'));
+                                warningBtn.style.display = is403 ? 'inline-block' : 'none';
+                            }
                         }
                     }
                 });
@@ -16790,6 +17137,27 @@ if (headerCtn) {
                             sm_showIgmSubscriptionModal();
                         });
                         label.appendChild(settingsBtn);
+
+                        const warningBtn = document.createElement('span');
+                        warningBtn.id = 'smIgmWarningBtn';
+                        warningBtn.textContent = '⚠️';
+                        warningBtn.title = 'Требуется проверка Qrator (ошибка 403) — нажмите для подробностей';
+                        warningBtn.style.cssText = `
+                            margin-left: 6px;
+                            cursor: pointer;
+                            display: none;
+                            opacity: 0.85;
+                            transition: opacity 0.2s, transform 0.2s;
+                        `;
+                        warningBtn.onmouseover = () => { warningBtn.style.opacity = '1'; warningBtn.style.transform = 'scale(1.1)'; };
+                        warningBtn.onmouseout = () => { warningBtn.style.opacity = '0.85'; warningBtn.style.transform = 'scale(1)'; };
+
+                        warningBtn.addEventListener('click', (e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            sm_showIgmAuthModal();
+                        });
+                        label.appendChild(warningBtn);
                     }
 
                     div.appendChild(label);
@@ -16797,61 +17165,123 @@ if (headerCtn) {
                 });
             }
 
-            function sm_showIgmSubscriptionModal() {
-                const modalId = 'smIgmSubscriptionModal';
-                if (document.getElementById(modalId)) return;
+            function sm_showIgmAuthModal() {
+                const modalId = 'smIgmAuthModal';
+                const existing = document.getElementById(modalId);
+                if (existing) existing.remove();
 
                 const modal = document.createElement('div');
                 modal.id = modalId;
                 modal.style.cssText = `
                     position: fixed; top: 0; left: 0; width: 100%; height: 100%;
-                    background-color: rgba(0,0,0,0.7); z-index: 10006;
+                    background-color: rgba(0,0,0,0.75); z-index: 10006;
                     display: flex; align-items: center; justify-content: center;
                 `;
 
                 const content = document.createElement('div');
                 content.style.cssText = `
                     background-color: #1f2c3a; color: #c6d4df; padding: 25px;
-                    border-radius: 5px; border: 1px solid #67c1f5;
-                    width: 90%; max-width: 450px; text-align: center;
+                    border-radius: 5px; border: 1px solid #FFB300;
+                    width: 90%; max-width: 470px; text-align: left;
+                    box-shadow: 0 5px 25px rgba(0,0,0,0.6);
                 `;
 
-                const useSubscription = GM_getValue('sm_igmgg_use_subscription_price', false);
-
                 content.innerHTML = `
-                    <h4 style="margin-top:0; color:#67c1f5;">Настройки IGM.gg</h4>
-                    <p style="margin-bottom:20px; line-height:1.5;">Включите этот параметр, если у вас есть активная подписка на IGM.gg, чтобы видеть цены с учётом подписочной скидки.</p>
-                    <label style="display:inline-flex; align-items:center; cursor:pointer; font-size: 15px;">
-                        <input type="checkbox" id="smIgmSubscriptionCheckbox" style="width:18px; height:18px; margin-right:10px;" ${useSubscription ? 'checked' : ''}>
-                        Учитывать скидку по подписке
-                    </label>
-                    <div style="margin-top:25px;">
-                        <button id="smIgmSubSave" class="salesMasterBtn">Сохранить и закрыть</button>
+                    <h4 style="margin-top:0; color:#FFB300; text-align:center;">IGM.gg заблокировал запрос (403)</h4>
+                    <p style="margin-bottom:12px; line-height:1.5;">
+                        Магазин <b>IGM.gg</b> использует защиту <b>Qrator</b> с JS-проверкой браузера. Без активной сессионной cookie запросы к его API отклоняются.
+                    </p>
+                    <p style="margin-bottom:20px; line-height:1.5; color:#9bb4c8;">
+                        <b>Как исправить:</b><br>
+                        1. Нажмите кнопку <b>«Открыть IGM.gg»</b>.<br>
+                        2. Подождите 2–3 секунды на открывшейся вкладке, пока сайт загрузится.<br>
+                        3. Вернитесь сюда и нажмите <b>«Повторить поиск»</b> (или «Обновить %»).
+                    </p>
+                    <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
+                        <button id="smIgmOpenSiteBtn" class="salesMasterBtn" style="background-color:#FFB300; color:#1b2838; border-color:#FFB300; font-weight:bold;">Открыть IGM.gg</button>
+                        <button id="smIgmRetrySearchBtn" class="salesMasterBtn" style="background-color:rgba(77, 136, 255, 0.8); border-color:#4D88FF;">Повторить поиск</button>
+                        <button id="smIgmAuthCloseBtn" class="salesMasterBtn">Закрыть</button>
                     </div>
                 `;
 
                 modal.appendChild(content);
                 document.body.appendChild(modal);
 
-                const closeModal = () => {
-                    const useSub = document.getElementById('smIgmSubscriptionCheckbox').checked;
-                    const oldValue = GM_getValue('sm_igmgg_use_subscription_price', false);
-
-                    if (useSub !== oldValue) {
-                        GM_setValue('sm_igmgg_use_subscription_price', useSub);
-                        if (sm_currentResults.some(r => r.storeId === 'igmgg')) {
-                            sm_renderResults();
-                        }
-                    }
-                    modal.remove();
+                document.getElementById('smIgmOpenSiteBtn').onclick = () => {
+                    window.open('https://igm.gg/', '_blank', 'noopener,noreferrer');
                 };
 
-                document.getElementById('smIgmSubSave').onclick = closeModal;
+                document.getElementById('smIgmRetrySearchBtn').onclick = () => {
+                    modal.remove();
+                    if (sm_searchBtn) sm_searchBtn.click();
+                };
+
+                document.getElementById('smIgmAuthCloseBtn').onclick = () => modal.remove();
 
                 modal.addEventListener('click', (e) => {
-                    if (e.target === modal) {
-                        closeModal();
-                    }
+                    if (e.target === modal) modal.remove();
+                });
+            }
+
+            function sm_showIgmAuthModal() {
+                const modalId = 'smIgmAuthModal';
+                const existing = document.getElementById(modalId);
+                if (existing) existing.remove();
+
+                const modal = document.createElement('div');
+                modal.id = modalId;
+                modal.style.cssText = `
+                    position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+                    background-color: rgba(0,0,0,0.75); z-index: 10006;
+                    display: flex; align-items: center; justify-content: center;
+                `;
+
+                const content = document.createElement('div');
+                content.style.cssText = `
+                    background-color: #1f2c3a; color: #c6d4df; padding: 25px;
+                    border-radius: 5px; border: 1px solid #FFB300;
+                    width: 90%; max-width: 470px; text-align: left;
+                    box-shadow: 0 5px 25px rgba(0,0,0,0.6);
+                `;
+
+                content.innerHTML = `
+                    <h4 style="margin-top:0; color:#FFB300; text-align:center;">IGM.gg заблокировал запрос (403)</h4>
+                    <p style="margin-bottom:12px; line-height:1.5;">
+                        Магазин <b>IGM.gg</b> использует защиту <b>Qrator</b> с JS-проверкой браузера. Без активной сессионной cookie запросы к его API отклоняются.
+                    </p>
+                    <p style="margin-bottom:20px; line-height:1.5; color:#9bb4c8;">
+                        <b>Как исправить:</b><br>
+                        1. Нажмите кнопку <b>«Открыть IGM.gg»</b>.<br>
+                        2. Подождите 2–3 секунды на открывшейся вкладке, пока сайт загрузится.<br>
+                        3. Вернитесь сюда и нажмите <b>«Повторить поиск»</b> (или «Обновить %»).
+                    </p>
+                    <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
+                        <button id="smIgmOpenSiteBtn" class="salesMasterBtn" style="background-color:#FFB300; color:#1b2838; border-color:#FFB300; font-weight:bold;">Открыть IGM.gg</button>
+                        <button id="smIgmRetrySearchBtn" class="salesMasterBtn" style="background-color:rgba(77, 136, 255, 0.8); border-color:#4D88FF;">Повторить поиск</button>
+                        <button id="smIgmAuthCloseBtn" class="salesMasterBtn">Закрыть</button>
+                    </div>
+                `;
+
+                modal.appendChild(content);
+                document.body.appendChild(modal);
+
+                document.getElementById('smIgmOpenSiteBtn').onclick = (e) => {
+                    const link = document.createElement('a');
+                    link.href = 'https://igm.gg/';
+                    link.target = '_blank';
+                    link.rel = 'noopener';
+                    link.click();
+                };
+
+                document.getElementById('smIgmRetrySearchBtn').onclick = () => {
+                    modal.remove();
+                    if (sm_searchBtn) sm_searchBtn.click();
+                };
+
+                document.getElementById('smIgmAuthCloseBtn').onclick = () => modal.remove();
+
+                modal.addEventListener('click', (e) => {
+                    if (e.target === modal) modal.remove();
                 });
             }
 
@@ -16867,13 +17297,38 @@ if (headerCtn) {
             async function sm_showModal() {
                 if (!sm_modal) sm_createModal();
 
-                if(sm_isMinimized) {
+                if (sm_isMinimized) {
                     sm_restoreModal();
                 }
                 const restoreBtn = document.getElementById('salesMasterRestoreBtn');
                 if (restoreBtn) restoreBtn.style.display = 'none';
                 document.getElementById('salesMasterContainer').style.display = 'flex';
                 sm_isMinimized = false;
+
+                if (!sm_modal._escHandler) {
+                    const handleEsc = (event) => {
+                        if (event.key === 'Escape') {
+                            const contextMenu = document.getElementById('smContextMenu');
+                            const helpPanel = document.getElementById('smFilterHelpPanel');
+                            const importModal = document.getElementById('smImportModal');
+                            const editQueryModal = document.getElementById('smEditQueryModal');
+                            const igmModal = document.getElementById('smIgmSubscriptionModal');
+                            const usdConfirmModal = document.getElementById('smUsdConfirmDialog');
+                            const overwriteModal = document.getElementById('smOverwriteConfirmModal');
+
+                            if (contextMenu) { contextMenu.remove(); }
+                            else if (helpPanel && helpPanel.style.display !== 'none') { sm_toggleFilterHelpPanel(); }
+                            else if (importModal) { importModal.remove(); }
+                            else if (editQueryModal) { editQueryModal.remove(); }
+                            else if (igmModal) { igmModal.remove(); }
+                            else if (usdConfirmModal) { usdConfirmModal.remove(); }
+                            else if (overwriteModal) { overwriteModal.remove(); }
+                            else { sm_hideModal(); }
+                        }
+                    };
+                    document.addEventListener('keydown', handleEsc);
+                    sm_modal._escHandler = handleEsc;
+                }
 
                 sm_currentSearchQuery = sm_getSteamGameName();
                 sm_steamPageOffersCache = [];
@@ -16909,7 +17364,7 @@ if (headerCtn) {
                 sm_updateCurrencyToggleButton();
 
                 if (scriptsConfig.salesMasterAutoSearch) {
-                    sm_triggerSearch(false, false);
+                    sm_triggerSearch(false, true);
                 } else {
                     sm_currentResults = [];
                     sm_resultsDiv.innerHTML = '';
@@ -17070,11 +17525,19 @@ if (headerCtn) {
                     dlc: ''
                 };
 
-                const createListHTML = (items) => {
-                    if (items.length === 0) return '<li>Нет данных</li>';
+                const populateListElement = (ulElement, items) => {
+                    ulElement.innerHTML = '';
+                    if (items.length === 0) {
+                        const emptyLi = document.createElement('li');
+                        emptyLi.textContent = 'Нет данных';
+                        ulElement.appendChild(emptyLi);
+                        return;
+                    }
                     const isUsdMode = sm_currentCurrencyMode === 'USD';
                     const rubToUsdRate = sm_exchangeRates['rub']?.usd || null;
-                    return items.map(item => {
+                    const frag = document.createDocumentFragment();
+
+                    items.forEach(item => {
                         let displayPrice = 'N/A';
                         if (item.price !== null) {
                             if (isUsdMode && rubToUsdRate) {
@@ -17084,11 +17547,26 @@ if (headerCtn) {
                                 displayPrice = `${Math.round(item.price).toLocaleString('ru-RU')} ₽`;
                             }
                         }
-                        return `<li data-id="${item.id}" data-type="${item.type}" title="${item.title}">
-                            <span class="sm-edit-title-text">${item.title}</span>
-                            <span class="sm-edit-price">${displayPrice}</span>
-                        </li>`;
-                    }).join('');
+
+                        const li = document.createElement('li');
+                        li.dataset.id = item.id;
+                        li.dataset.type = item.type;
+                        li.title = item.title;
+
+                        const titleSpan = document.createElement('span');
+                        titleSpan.className = 'sm-edit-title-text';
+                        titleSpan.textContent = item.title;
+
+                        const priceSpan = document.createElement('span');
+                        priceSpan.className = 'sm-edit-price';
+                        priceSpan.textContent = displayPrice;
+
+                        li.appendChild(titleSpan);
+                        li.appendChild(priceSpan);
+                        frag.appendChild(li);
+                    });
+
+                    ulElement.appendChild(frag);
                 };
 
                 const sortList = (list, state) => {
@@ -17124,6 +17602,16 @@ if (headerCtn) {
                     });
                 };
 
+                const attachItemClickListeners = () => {
+                    modal.querySelectorAll('.sm-edit-list li[data-id]').forEach(li => {
+                        li.addEventListener('click', () => {
+                            modal.querySelectorAll('li.selected').forEach(sel => sel.classList.remove('selected'));
+                            li.classList.add('selected');
+                            document.getElementById('smEditQueryInput').value = li.querySelector('.sm-edit-title-text').textContent.trim();
+                        });
+                    });
+                };
+
                 const renderLists = () => {
                     const editionsList = document.getElementById('sm-edit-editions-list');
                     const dlcList = document.getElementById('sm-edit-dlc-list');
@@ -17138,8 +17626,8 @@ if (headerCtn) {
                     sortList(filteredEditions, sortState.editions);
                     sortList(filteredDLCs, sortState.dlc);
 
-                    editionsList.innerHTML = createListHTML(filteredEditions);
-                    dlcList.innerHTML = createListHTML(filteredDLCs);
+                    populateListElement(editionsList, filteredEditions);
+                    populateListElement(dlcList, filteredDLCs);
                     updateSortButtonsUI();
                     attachItemClickListeners();
                 };
@@ -17157,16 +17645,6 @@ if (headerCtn) {
                         state.direction = defaultDirections[field];
                     }
                     renderLists();
-                };
-
-                const attachItemClickListeners = () => {
-                    modal.querySelectorAll('.sm-edit-list li').forEach(li => {
-                        li.addEventListener('click', () => {
-                            modal.querySelectorAll('li.selected').forEach(sel => sel.classList.remove('selected'));
-                            li.classList.add('selected');
-                            document.getElementById('smEditQueryInput').value = li.querySelector('.sm-edit-title-text').textContent.trim();
-                        });
-                    });
                 };
 
                 modal.innerHTML = `
@@ -17214,7 +17692,16 @@ if (headerCtn) {
                 input.focus();
 
                 const saveAndClose = () => {
+                    const prevQuery = sm_currentSearchQuery;
                     sm_currentSearchQuery = input.value.trim();
+                    const filterInput = document.getElementById('smTitleFilterInput');
+                    if (filterInput && sm_currentSearchQuery !== prevQuery) {
+                        if (scriptsConfig.salesMasterAutoInsertTitle) {
+                            filterInput.value = sm_currentSearchQuery;
+                        } else if (filterInput.value.trim() === prevQuery) {
+                            filterInput.value = '';
+                        }
+                    }
                     const selectedLi = modal.querySelector('li.selected');
                     sm_selectedSteamItem = null;
                     if (selectedLi) {
@@ -17249,17 +17736,17 @@ if (headerCtn) {
                     if (e.key === 'Enter') saveAndClose();
                 };
                 let mousedownOnBackdrop = false;
-                modal.addEventListener('mousedown', (e) => {
-                    if (e.target === modal) {
-                        mousedownOnBackdrop = true;
-                    }
-                });
-                modal.addEventListener('mouseup', (e) => {
-                    if (e.target === modal && mousedownOnBackdrop) {
-                        modal.remove();
-                    }
-                    mousedownOnBackdrop = false;
-                });
+                modal.addEventListener('mousedown', (e) => {
+                    if (e.target === modal) {
+                        mousedownOnBackdrop = true;
+                    }
+                });
+                modal.addEventListener('mouseup', (e) => {
+                    if (e.target === modal && mousedownOnBackdrop) {
+                        modal.remove();
+                    }
+                    mousedownOnBackdrop = false;
+                });
 
                 modal.querySelectorAll('.sm-edit-filter-input').forEach(filterInput => {
                     filterInput.addEventListener('input', (e) => {
@@ -17363,13 +17850,14 @@ if (headerCtn) {
                             })
                             .catch(error => {
                                 sm_stores[storeModule.id].status = 'error';
+                                sm_stores[storeModule.id].statusCode = error.status || null;
                                 sm_stores[storeModule.id].error = error.message || 'Неизвестная ошибка';
                                 sm_logError(storeModule.name, `Ошибка при запросе: ${sm_stores[storeModule.id].error}`, error);
                                 return [];
                             })
                             .finally(() => {
                                 sm_activeRequests--;
-                                sm_updateLoadingProgress(totalStoresToCheck);
+                                sm_updateLoadingProgress(totalStoresToCheck, initialSearch);
                             })
                         );
                     } else {
@@ -17379,7 +17867,7 @@ if (headerCtn) {
 
                 const otherStoresResultsArrays = await Promise.all(promises);
                 sm_currentResults = [...finalSteamResults, ...otherStoresResultsArrays.flat()];
-                sm_updateLoadingProgress(totalStoresToCheck);
+                sm_updateLoadingProgress(totalStoresToCheck, initialSearch);
                 if (sm_currentResults.length > 0) {
                     sm_applySort(sm_currentSort.field, sm_currentSort.direction);
                     sm_renderResults();
@@ -17389,60 +17877,60 @@ if (headerCtn) {
                 }
             }
 
-            function sm_updateLoadingProgress(totalStores) {
-                const completedStores = Object.values(sm_stores).filter(s => s.status !== 'pending').length;
-                const skippedStores = Object.values(sm_stores).filter(s => s.status === 'skipped').length;
-                const errorStores = Object.values(sm_stores).filter(s => s.status === 'error');
-                const searchedCompletedCount = completedStores - skippedStores;
+            function sm_updateLoadingProgress(totalStores, initialSearch = false) {
+                const completedStores = Object.values(sm_stores).filter(s => s.status !== 'pending').length;
+                const skippedStores = Object.values(sm_stores).filter(s => s.status === 'skipped').length;
+                const errorStores = Object.values(sm_stores).filter(s => s.status === 'error');
+                const searchedCompletedCount = completedStores - skippedStores;
 
-                if (sm_activeRequests > 0) {
-                    sm_updateStatus(`Загрузка... (${searchedCompletedCount}/${totalStores})`, true);
-                } else {
-                    let statusMessage = '';
-                    if (sm_currentResults.length > 0) {
-                        statusMessage = `Найдено ${sm_currentResults.length} предложений. `;
-                    } else {
+                if (sm_activeRequests > 0) {
+                    sm_updateStatus(`Загрузка... (${searchedCompletedCount}/${totalStores})`, true);
+                } else {
+                    let statusMessage = '';
+                    if (sm_currentResults.length > 0) {
+                        statusMessage = `Найдено ${sm_currentResults.length} предложений. `;
+                    } else {
                         const gameName = sm_currentSearchQuery;
-                        if (gameName) {
-                           statusMessage = `Предложений не найдено. `;
-                        } else {
-                           statusMessage = `Введите запрос или обновите для поиска.`;
-                        }
-                    }
-                    if (errorStores.length > 0) {
-                        statusMessage += `Ошибки в магазинах: ${errorStores.map(s => s.name).join(', ')}.`;
-                    }
-                    if (sm_currentResults.length === 0 && errorStores.length === 0 && sm_activeRequests === 0 && sm_currentSearchQuery) {
+                        if (gameName) {
+                            statusMessage = `Предложений не найдено. `;
+                        } else {
+                            statusMessage = `Введите запрос или обновите для поиска.`;
+                        }
+                    }
+                    if (errorStores.length > 0) {
+                        statusMessage += `Ошибки в магазинах: ${errorStores.map(s => s.name).join(', ')}.`;
+                    }
+                    if (sm_currentResults.length === 0 && errorStores.length === 0 && sm_activeRequests === 0 && sm_currentSearchQuery) {
                         statusMessage = `По запросу "${sm_currentSearchQuery}" ничего не найдено в выбранных магазинах.`;
-                    }
+                    }
 
-                    sm_updateStatus(statusMessage.trim(), false);
+                    sm_updateStatus(statusMessage.trim(), false);
                     sm_highlightErrorStores();
 
-                    if (scriptsConfig.salesMasterAutoInsertTitle) {
+                    if (initialSearch && scriptsConfig.salesMasterAutoInsertTitle) {
                         const filterInput = document.getElementById('smTitleFilterInput');
-                        if (sm_currentSearchQuery && filterInput) {
+                        if (sm_currentSearchQuery && filterInput && !filterInput.value) {
                             filterInput.value = sm_currentSearchQuery;
                         }
                     }
 
-                    const anyFilterActive = (parseFloat(sm_currentFilters.priceMin) || 0) > 0 || (parseFloat(sm_currentFilters.priceMax) || Infinity) < Infinity ||
-                                            (parseFloat(sm_currentFilters.discountPercentMin) || 0) > 0 || (parseFloat(sm_currentFilters.discountPercentMax) || 100) < 100 ||
-                                            (parseFloat(sm_currentFilters.discountAmountMin) || 0) > 0 || (parseFloat(sm_currentFilters.discountAmountMax) || Infinity) < Infinity ||
-                                            sm_currentFilters.hasDiscount || sm_exclusionKeywords.length > 0 ||
-                                            Object.values(sm_currentFilters.stores).some(v => v === false) ||
-                                            (document.getElementById('smTitleFilterInput')?.value.trim() || '').length > 0;
-                    const visibleItems = sm_resultsDiv.querySelectorAll('.salesMasterItem:not(.hidden-by-filter)').length;
+                    const anyFilterActive = (parseFloat(sm_currentFilters.priceMin) || 0) > 0 || (parseFloat(sm_currentFilters.priceMax) || Infinity) < Infinity ||
+                                            (parseFloat(sm_currentFilters.discountPercentMin) || 0) > 0 || (parseFloat(sm_currentFilters.discountPercentMax) || 100) < 100 ||
+                                            (parseFloat(sm_currentFilters.discountAmountMin) || 0) > 0 || (parseFloat(sm_currentFilters.discountAmountMax) || Infinity) < Infinity ||
+                                            sm_currentFilters.hasDiscount || sm_exclusionKeywords.length > 0 ||
+                                            Object.values(sm_currentFilters.stores).some(v => v === false) ||
+                                            (document.getElementById('smTitleFilterInput')?.value.trim() || '').length > 0;
+                    const visibleItems = sm_resultsDiv.querySelectorAll('.salesMasterItem:not(.hidden-by-filter)').length;
 
-                    if (visibleItems === 0 && sm_currentResults.length > 0 && anyFilterActive) {
-                        const statusDivInHeader = document.getElementById('salesMasterHeaderStatus');
-                        if (statusDivInHeader) {
-                            let currentStatus = statusDivInHeader.textContent.replace(' Нет товаров, соответствующих фильтрам.', '');
-                            statusDivInHeader.textContent = currentStatus.trim() + ' Нет товаров, соответствующих фильтрам.';
-                        }
-                    }
-                }
-            }
+                    if (visibleItems === 0 && sm_currentResults.length > 0 && anyFilterActive) {
+                        const statusDivInHeader = document.getElementById('salesMasterHeaderStatus');
+                        if (statusDivInHeader) {
+                            let currentStatus = statusDivInHeader.textContent.replace(' Нет товаров, соответствующих фильтрам.', '');
+                            statusDivInHeader.textContent = currentStatus.trim() + ' Нет товаров, соответствующих фильтрам.';
+                        }
+                    }
+                }
+            }
 
             // --- Сортировка ---
             function sm_handleSort(field) {
@@ -18084,6 +18572,12 @@ if (headerCtn) {
                     link.href = item.productUrl || item.storeUrl || '#';
                     link.target = '_blank';
                     link.rel = 'noopener noreferrer nofollow';
+                    link.draggable = false;
+                    link.addEventListener('click', (e) => {
+                        if (window.getSelection().toString().trim().length > 0) {
+                            e.preventDefault();
+                        }
+                    });
 
                     const imageWrapper = document.createElement('div');
                     imageWrapper.className = 'sm-card-image-wrapper';
@@ -18136,7 +18630,7 @@ if (headerCtn) {
                             currentPriceSpan.textContent = item.currentPrice === null ? 'Нет цены' : 'Нет курса';
                         }
                     } else {
-                        currentPriceSpan.textContent = item.currentPrice !== null ? `${parseFloat(item.currentPrice).toFixed(0).toLocaleString('ru-RU')} ₽` : 'Нет цены';
+                        currentPriceSpan.textContent = item.currentPrice !== null ? `${Math.round(Number(item.currentPrice)).toLocaleString('ru-RU')} ₽` : 'Нет цены';
                     }
                     priceDiv.appendChild(currentPriceSpan);
 
@@ -18152,7 +18646,7 @@ if (headerCtn) {
                                 const usdOriginalPrice = item.originalPrice * rubToUsdRate;
                                 originalPriceSpan.textContent = `$${usdOriginalPrice.toFixed(2)}`;
                             } else {
-                                originalPriceSpan.textContent = `${parseFloat(item.originalPrice).toFixed(0).toLocaleString('ru-RU')} ₽`;
+                                originalPriceSpan.textContent = `${Math.round(Number(item.originalPrice)).toLocaleString('ru-RU')} ₽`;
                             }
                             priceDiv.appendChild(originalPriceSpan);
                         }
@@ -18187,10 +18681,13 @@ if (headerCtn) {
                             };
                             storeInfoContainer.appendChild(sellerLink);
                         } catch (e) {
-                            const sellerText = document.createElement('div'); sellerText.className = 'sm-seller-link no-link'; sellerText.textContent = `Продавец: ${item.sellerName}`; storeInfoContainer.appendChild(sellerText);
+                            const sellerText = document.createElement('div');
+                            sellerText.className = 'sm-seller-link no-link';
+                            sellerText.textContent = `Продавец: ${item.sellerName}`;
+                            storeInfoContainer.appendChild(sellerText);
                         }
                     } else if (item.storeId === 'ggsel' && item.sellerId && item.sellerName) {
-                        const sellerLink = document.createElement('span'); // Меняем 'a' на 'span'
+                        const sellerLink = document.createElement('span');
                         sellerLink.className = 'sm-seller-link';
                         sellerLink.textContent = `Продавец: ${item.sellerName}`;
                         sellerLink.title = `Перейти к продавцу: ${item.sellerName}`;
@@ -19247,11 +19744,14 @@ if (headerCtn) {
                 }
 
                 .salesMasterItem a {
-                	text-decoration: none;
-                	color: inherit;
-                	display: flex;
-                	flex-direction: column;
-                	height: 100%;
+                    text-decoration: none;
+                    color: inherit;
+                    display: flex;
+                    flex-direction: column;
+                    height: 100%;
+                    -webkit-user-select: text;
+                    user-select: text;
+                    -webkit-user-drag: none;
                 }
 
                 /* --- Стили для выделения предложений со страницы Steam --- */
@@ -20108,86 +20608,6 @@ if (headerCtn) {
                         return results;
                     }
                 }, // --- Конец модуля GamerBase ---
-
-                { // --- Модуль Igromagaz ---
-                    id: 'igromagaz',
-                    name: 'Igromagaz',
-                    baseUrl: 'https://www.igromagaz.ru',
-                    searchUrlTemplate: 'https://www.igromagaz.ru/search/?q={query}&quantity_in=Y',
-                    isEnabled: true,
-                    fetch: async function(query) {
-                        const searchUrl = this.searchUrlTemplate.replace('{query}', encodeURIComponent(query));
-                        return new Promise((resolve, reject) => {
-                            GM_xmlhttpRequest({
-                                method: "GET",
-                                url: searchUrl,
-                                timeout: SM_REQUEST_TIMEOUT_MS,
-                                onload: (response) => {
-                                    if (response.status >= 200 && response.status < 400) {
-                                        resolve(this.parseHtml(response.responseText, this));
-                                    } else {
-                                        reject(new Error(`HTTP статус ${response.status}`));
-                                    }
-                                },
-                                onerror: (error) => reject(new Error('Сетевая ошибка')),
-                                ontimeout: () => reject(new Error('Таймаут запроса'))
-                            });
-                        });
-                    },
-                    parseHtml: function(htmlString, storeModule) {
-                        const results = [];
-                        const parser = new DOMParser();
-                        const doc = parser.parseFromString(htmlString, 'text/html');
-                        const items = doc.querySelectorAll('.product-card');
-
-                        items.forEach(item => {
-                            try {
-                                const notAvailableElement = item.querySelector('.product-availability--not-available');
-                                const notifyButton = item.querySelector('.button-notify-js');
-                                if (notAvailableElement || notifyButton) {
-                                    return;
-                                }
-
-                                const titleLinkElement = item.querySelector('a.product-title');
-                                const imageLinkElement = item.querySelector('a.product-img');
-                                const imgElement = imageLinkElement?.querySelector('img');
-                                const priceElement = item.querySelector('.product-price__standart');
-                                const oldPriceElement = item.querySelector('.product-price__fail');
-                                const discountElement = item.querySelector('.sale-label');
-
-                                const productName = titleLinkElement?.textContent?.trim();
-                                const productUrl = titleLinkElement?.getAttribute('href') || imageLinkElement?.getAttribute('href');
-                                const imageUrl = imgElement?.getAttribute('src');
-                                const currentPrice = priceElement ? sm_parsePrice(priceElement.textContent) : null;
-                                const originalPrice = oldPriceElement ? sm_parsePrice(oldPriceElement.textContent) : null;
-                                const discountPercent = discountElement ? sm_parsePercent(discountElement.textContent) : null;
-
-                                if (!productName || !productUrl || currentPrice === null) {
-                                    return;
-                                }
-
-                                let data = {
-                                    storeId: storeModule.id,
-                                    storeName: storeModule.name,
-                                    storeUrl: storeModule.baseUrl,
-                                    productName: productName,
-                                    productUrl: productUrl.startsWith('/') ? storeModule.baseUrl + productUrl : productUrl,
-                                    imageUrl: imageUrl?.startsWith('/') ? storeModule.baseUrl + imageUrl : imageUrl,
-                                    currentPrice: currentPrice,
-                                    originalPrice: originalPrice,
-                                    discountPercent: discountPercent,
-                                    discountAmount: null,
-                                    currency: 'RUB',
-                                    isAvailable: true
-                                };
-                                results.push(sm_calculateMissingValues(data));
-                            } catch (e) {
-                                sm_logError(storeModule.name, 'Ошибка парсинга элемента', e);
-                            }
-                        });
-                        return results;
-                    }
-                }, // --- Конец модуля Igromagaz ---
 
                 { // --- Модуль GamesForFarm ---
                     id: 'gamesforfarm',
@@ -21296,80 +21716,70 @@ if (headerCtn) {
                     }
                 }, // --- Конец модуля Plati.Market ---
 
-                { // --- Модуль Rushbe ---
-                    id: 'rushbe',
-                    name: 'Rushbe',
-                    baseUrl: 'https://rushbe.ru',
-                    searchUrlTemplate: 'https://rushbe.ru/gateway/api/game-center/games/catalog/search',
+                { // --- Модуль МТС Fog Play ---
+                    id: 'fogplay',
+                    name: 'МТС Fog Play',
+                    baseUrl: 'https://fogplay.mts.ru',
+                    searchUrlTemplate: 'https://fogplay.mts.ru/keys/?search={query}',
                     isEnabled: true,
                     fetch: async function(query) {
-                        const storeModule = this;
-                        const searchUrl = this.searchUrlTemplate;
-
-                        const requestPayload = {
-                            filter: query
-                        };
-
-                        const requestHeaders = {
-                            'accept': 'application/json, text/plain, */*',
-                            'content-type': 'application/json;charset=UTF-8',
-                        };
-
+                        const searchUrl = this.searchUrlTemplate.replace('{query}', encodeURIComponent(query));
                         return new Promise((resolve, reject) => {
                             GM_xmlhttpRequest({
-                                method: "POST",
+                                method: "GET",
                                 url: searchUrl,
-                                headers: requestHeaders,
-                                data: JSON.stringify(requestPayload),
-                                responseType: 'json',
+                                headers: {
+                                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                                    "User-Agent": navigator.userAgent
+                                },
                                 timeout: SM_REQUEST_TIMEOUT_MS,
                                 onload: (response) => {
-                                    if (response.status >= 200 && response.status < 400 && response.response) {
-                                        resolve(this.parseApiResponse(response.response, storeModule));
+                                    if (response.status >= 200 && response.status < 400) {
+                                        resolve(this.parseHtml(response.responseText, this));
                                     } else {
                                         reject(new Error(`HTTP статус ${response.status}`));
                                     }
                                 },
-                                onerror: (error) => reject(new Error('Сетевая ошибка')),
+                                onerror: () => reject(new Error('Сетевая ошибка')),
                                 ontimeout: () => reject(new Error('Таймаут запроса'))
                             });
                         });
                     },
-                    parseApiResponse: function(items, storeModule) {
+                    parseHtml: function(htmlString, storeModule) {
                         const results = [];
-                        if (!Array.isArray(items)) {
-                            sm_logError(storeModule.name, 'Ответ API не является массивом', items);
-                            return results;
-                        }
+                        const parser = new DOMParser();
+                        const doc = parser.parseFromString(htmlString, 'text/html');
+                        const items = doc.querySelectorAll('#offers_grid article.card');
 
                         items.forEach(item => {
                             try {
-                                if (item.outOfStock === true) {
-                                    return;
-                                }
-                                const isSteamGame = item.activations?.some(act => act.code === 'steam');
-                                if (!isSteamGame) {
-                                    return;
-                                }
+                                const titleEl = item.querySelector('.card__title');
+                                const priceEl = item.querySelector('.card__price');
+                                const linkEl = item.querySelector('a.stretched-link');
+                                const imgEl = item.querySelector('img.card__icon');
 
-                                const productName = item.gameName?.trim();
-                                const productUrlRaw = item.link ? `/games/${item.link}` : null;
-                                const imageUrlRaw = item.horizontalCover?.preview;
-                                const currentPrice = sm_parsePrice(item.priceWithSale);
-                                const originalPrice = sm_parsePrice(item.priceWithoutSale);
-                                const discountPercent = item.sale || 0;
+                                const productName = titleEl?.textContent?.trim();
+                                const productUrlRaw = linkEl?.getAttribute('href');
+                                const currentPrice = priceEl ? sm_parsePrice(priceEl.textContent) : null;
 
                                 if (!productName || !productUrlRaw || currentPrice === null) {
                                     return;
                                 }
 
-                                if (item.hasDlc && !productName.toLowerCase().includes('dlc') && !productName.toLowerCase().includes('pack')) {
+                                let imageUrl = imgEl?.getAttribute('src') || null;
+                                if (imageUrl) {
+                                    if (imageUrl.startsWith('//')) {
+                                        imageUrl = 'https:' + imageUrl;
+                                    } else if (imageUrl.startsWith('/')) {
+                                        imageUrl = storeModule.baseUrl + imageUrl;
+                                    }
                                 }
 
-                                const productUrl = storeModule.baseUrl + productUrlRaw;
-                                const imageUrl = imageUrlRaw ? storeModule.baseUrl + imageUrlRaw : null;
+                                const productUrl = productUrlRaw.startsWith('/')
+                                    ? storeModule.baseUrl + productUrlRaw
+                                    : productUrlRaw;
 
-                                let data = {
+                                const data = {
                                     storeId: storeModule.id,
                                     storeName: storeModule.name,
                                     storeUrl: storeModule.baseUrl,
@@ -21377,22 +21787,22 @@ if (headerCtn) {
                                     productUrl: productUrl,
                                     imageUrl: imageUrl,
                                     currentPrice: currentPrice,
-                                    originalPrice: (originalPrice && originalPrice > currentPrice) ? originalPrice : currentPrice,
-                                    discountPercent: discountPercent > 0 ? discountPercent : null,
+                                    originalPrice: null,
+                                    discountPercent: null,
                                     discountAmount: null,
                                     currency: 'RUB',
                                     isAvailable: true
                                 };
 
                                 results.push(sm_calculateMissingValues(data));
-
                             } catch (e) {
-                                sm_logError(storeModule.name, 'Ошибка парсинга элемента API', e);
+                                sm_logError(storeModule.name, 'Ошибка парсинга карточки Fog Play', e);
                             }
                         });
+
                         return results;
                     }
-                }, // --- Конец модуля Rushbe ---
+                }, // --- Конец модуля МТС Fog Play ---
 
                 { // --- Модуль Sous-Buy ---
                     id: 'sousbuy',
@@ -21491,16 +21901,19 @@ if (headerCtn) {
                     isEnabled: true,
                     fetch: async function(query) {
                         const storeModule = this;
-                        const requestPayload = {
+                        const requestPayload = JSON.stringify({
                             limit: 20,
                             offset: 0,
                             search: query
-                        };
+                        });
                         const requestHeaders = {
-                            'accept': 'application/json, text/plain, */*',
-                            'content-type': 'application/json;charset=UTF-8',
-                            "x-igm-app": "igm",
-                            "x-igm-locale": "ru",
+                            'Accept': '*/*',
+                            'Accept-Language': 'ru',
+                            'Content-Type': 'application/json',
+                            'Origin': 'https://igm.gg',
+                            'Referer': 'https://igm.gg/',
+                            'x-igm-app': 'igm',
+                            'x-igm-locale': 'ru'
                         };
 
                         return new Promise((resolve, reject) => {
@@ -21508,17 +21921,19 @@ if (headerCtn) {
                                 method: "POST",
                                 url: storeModule.apiUrl,
                                 headers: requestHeaders,
-                                data: JSON.stringify(requestPayload),
+                                data: requestPayload,
                                 responseType: 'json',
                                 timeout: SM_REQUEST_TIMEOUT_MS,
                                 onload: (response) => {
                                     if (response.status >= 200 && response.status < 400 && response.response) {
-                                        resolve(this.parseApiResponse(response.response, storeModule));
+                                        resolve(storeModule.parseApiResponse(response.response, storeModule));
                                     } else {
-                                        reject(new Error(`HTTP статус ${response.status}`));
+                                        const err = new Error(`HTTP статус ${response.status}`);
+                                        err.status = response.status;
+                                        reject(err);
                                     }
                                 },
-                                onerror: (error) => reject(new Error('Сетевая ошибка')),
+                                onerror: () => reject(new Error('Сетевая ошибка')),
                                 ontimeout: () => reject(new Error('Таймаут запроса'))
                             });
                         });
@@ -21917,7 +22332,7 @@ if (headerCtn) {
                     return;
                 }
 
-                const userDefaultRegion = GM_getValue('use_incognito_default_region', 'US').toLowerCase();
+                const userDefaultRegion = getConfiguredIncognitoRegion();
                 const regionsToTry = [...new Set([userDefaultRegion, ...wf_FALLBACK_REGIONS])];
 
                 for (const region of regionsToTry) {
@@ -22664,7 +23079,6 @@ if (headerCtn) {
             const UIWL_CHUNK_SIZE = 24;
             let uiwl_galleryItems = [];
             let uiwl_galleryLimit = 0;
-            let uiwl_db = {};
 
             function getUiwlDb() {
                 try { return JSON.parse(GM_getValue(UIWL_DB_KEY, "{}")); }
@@ -22687,7 +23101,11 @@ if (headerCtn) {
                 return db;
             }
 
-            uiwl_db = getUiwlDb();
+            function getAppMetaFromPage() {
+                const name = document.querySelector('#appHubAppName')?.textContent.trim() || `App ${appId}`;
+                const headerUrl = document.querySelector('.game_header_image_full')?.src || `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${appId}/header.jpg`;
+                return { name, headerUrl };
+            }
 
             GM_addStyle(`
                 #queueActionsCtn.uiwl-fixed-layout { justify-content: flex-start !important; }
@@ -22744,24 +23162,49 @@ if (headerCtn) {
                 });
             }
 
-            async function removeFromOfficialWishlist(appId) {
-                const sessionidMatch = document.cookie.match(/sessionid=([^;]+)/);
+            function isUserLoggedIn(userData) {
+                if (!userData || !Array.isArray(userData.rgOwnedApps)) return false;
+                const hasAccountData =
+                    userData.rgOwnedApps.length > 0 ||
+                    (Array.isArray(userData.rgWishlist) && userData.rgWishlist.length > 0) ||
+                    (Array.isArray(userData.rgOwnedPackages) && userData.rgOwnedPackages.length > 0);
+                const hasLoginCookie = /(?:^|;\s*)steamLoginSecure=/.test(document.cookie);
+                return hasAccountData || hasLoginCookie;
+            }
+
+            async function removeFromOfficialWishlist(targetAppId) {
+                const sessionidMatch = document.cookie.match(/(?:^|;\s*)sessionid=([^;]+)/);
                 if (!sessionidMatch) return false;
 
                 return new Promise(resolve => {
                     GM_xmlhttpRequest({
                         method: 'POST',
                         url: 'https://store.steampowered.com/api/removefromwishlist',
-                        data: `sessionid=${sessionidMatch[1]}&appid=${appId}`,
+                        data: `sessionid=${encodeURIComponent(sessionidMatch[1])}&appid=${targetAppId}`,
                         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                        onload: (res) => resolve(res.status === 200),
+                        onload: (res) => {
+                            if (res.status !== 200) return resolve(false);
+                            try {
+                                const json = JSON.parse(res.responseText);
+                                resolve(Boolean(json && json.success === true));
+                            } catch (e) {
+                                resolve(false);
+                            }
+                        },
                         onerror: () => resolve(false)
                     });
                 });
             }
 
+            function updateGalleryHeaderCount(count) {
+                const titleEl = document.querySelector('#uiwl-modal .uiwl-header-title');
+                if (titleEl) {
+                    titleEl.textContent = `Недоступное желаемое (Локальный список: ${count})`;
+                }
+            }
+
             function openLocalWishlistGallery() {
-                uiwl_db = getUiwlDb();
+                const db = getUiwlDb();
 
                 let modal = document.getElementById('uiwl-modal');
                 if (!modal) {
@@ -22780,7 +23223,7 @@ if (headerCtn) {
                     document.body.appendChild(modal);
 
                     modal.querySelector('.uiwl-close-btn').onclick = () => modal.style.display = 'none';
-                    modal.onclick = (e) => { if(e.target === modal) modal.style.display = 'none'; };
+                    modal.onclick = (e) => { if (e.target === modal) modal.style.display = 'none'; };
 
                     const grid = modal.querySelector('#uiwl-gallery-grid');
                     grid.addEventListener('scroll', function() {
@@ -22795,14 +23238,16 @@ if (headerCtn) {
 
                 uiwl_galleryLimit = UIWL_CHUNK_SIZE;
                 document.getElementById('uiwl-gallery-grid').innerHTML = '';
-                uiwl_sortAndRenderGallery();
+                uiwl_sortAndRenderGallery(db);
 
                 modal.style.display = 'flex';
             }
 
-            function uiwl_sortAndRenderGallery() {
-                uiwl_galleryItems = Object.entries(uiwl_db).map(([id, data]) => ({ id, ...data }));
-                uiwl_galleryItems.sort((a, b) => b.addedAt - a.addedAt);
+            function uiwl_sortAndRenderGallery(db) {
+                uiwl_galleryItems = Object.entries(db).map(([id, data]) => ({ id, ...data }));
+                uiwl_galleryItems.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+
+                updateGalleryHeaderCount(uiwl_galleryItems.length);
 
                 if (uiwl_galleryItems.length === 0) {
                     document.getElementById('uiwl-gallery-grid').innerHTML = '<div style="color:#8f98a0; grid-column: 1/-1; text-align:center; padding: 40px; font-size: 15px;">Ваш локальный список желаемого пуст.</div>';
@@ -22820,31 +23265,49 @@ if (headerCtn) {
                 const frag = document.createDocumentFragment();
 
                 itemsToRender.forEach(data => {
-                    const id = data.id;
-                    const dateAdded = new Date(data.addedAt).toLocaleDateString('ru-RU');
+                    const id = String(data.id).replace(/\D/g, '');
+                    const safeName = String(data.name || `App ${id}`);
+                    const fallbackImg = `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${id}/header.jpg`;
+                    const dateAdded = data.addedAt ? new Date(data.addedAt).toLocaleDateString('ru-RU') : '—';
+
                     const card = document.createElement('div');
                     card.className = 'uiwl-card';
                     card.innerHTML = `
                         <button class="uiwl-card-remove" title="Удалить из списка">X</button>
-                        <a href="https://store.steampowered.com/app/${id}" target="_blank">
-                            <img src="${data.headerUrl}" onerror="this.src='https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${id}/header.jpg'" loading="lazy">
+                        <a href="https://store.steampowered.com/app/${id}" target="_blank" rel="noopener noreferrer">
+                            <img loading="lazy">
                         </a>
                         <div class="uiwl-card-body">
-                            <a href="https://store.steampowered.com/app/${id}" target="_blank" class="uiwl-card-title" title="${data.name}">${data.name}</a>
-                            <div class="uiwl-card-date">Добавлено: ${dateAdded}</div>
+                            <a href="https://store.steampowered.com/app/${id}" target="_blank" rel="noopener noreferrer" class="uiwl-card-title"></a>
+                            <div class="uiwl-card-date"></div>
                         </div>
                     `;
 
+                    const imgEl = card.querySelector('img');
+                    imgEl.src = data.headerUrl || fallbackImg;
+                    imgEl.onerror = function() {
+                        this.onerror = null;
+                        this.src = fallbackImg;
+                    };
+
+                    const titleLink = card.querySelector('.uiwl-card-title');
+                    titleLink.textContent = safeName;
+                    titleLink.title = safeName;
+
+                    card.querySelector('.uiwl-card-date').textContent = `Добавлено: ${dateAdded}`;
+
                     card.querySelector('.uiwl-card-remove').onclick = (e) => {
                         e.preventDefault();
-                        if (confirm(`Удалить "${data.name}" из локального списка желаемого?`)) {
-                            uiwl_db = deleteFromUiwlDb(id);
+                        if (confirm(`Удалить "${safeName}" из локального списка желаемого?`)) {
+                            const updatedDb = deleteFromUiwlDb(id);
+                            const remainingCount = Object.keys(updatedDb).length;
+                            updateGalleryHeaderCount(remainingCount);
                             card.remove();
 
-                            if (id == appId) {
+                            if (Number(id) === appId) {
                                 renderActionState('not_in_wishlist');
                             }
-                            if (Object.keys(uiwl_db).length === 0) {
+                            if (remainingCount === 0) {
                                 grid.innerHTML = '<div style="color:#8f98a0; grid-column: 1/-1; text-align:center; padding: 40px; font-size: 15px;">Ваш локальный список желаемого пуст.</div>';
                             }
                         }
@@ -22860,6 +23323,50 @@ if (headerCtn) {
                         uiwl_renderGalleryChunk();
                     }
                 }, 50);
+            }
+
+            function attachDropdownMenu(wrapper, { showRemove = false } = {}) {
+                const dbCount = Object.keys(getUiwlDb()).length;
+                if (!showRemove && dbCount === 0) return;
+
+                const mainBtn = wrapper.firstElementChild;
+                if (mainBtn) {
+                    mainBtn.style.borderTopRightRadius = '0';
+                    mainBtn.style.borderBottomRightRadius = '0';
+                }
+
+                const dropdownWrap = document.createElement('div');
+                dropdownWrap.className = 'queue_control_button queue_btn_menu';
+                dropdownWrap.style.cssText = 'margin: 0; border-top-left-radius: 0; border-bottom-left-radius: 0;';
+                dropdownWrap.innerHTML = `
+                    <div class="queue_menu_arrow queue_btn_active btn_medium" style="height: 32px; display: flex; align-items: center;">
+                        <span><img src="https://store.fastly.steamstatic.com/public/images/v6/btn_arrow_down_padded.png"></span>
+                    </div>
+                    <div class="uiwl-dropdown">
+                        <a href="#" class="uiwl-opt-gallery">Управление недоступным желаемым</a>
+                        ${showRemove ? '<a href="#" class="uiwl-opt-remove">Удалить из списка</a>' : ''}
+                    </div>
+                `;
+
+                const menu = dropdownWrap.querySelector('.uiwl-dropdown');
+                dropdownWrap.onmouseenter = () => menu.style.display = 'block';
+                dropdownWrap.onmouseleave = () => menu.style.display = 'none';
+
+                dropdownWrap.querySelector('.uiwl-opt-gallery').onclick = (e) => {
+                    e.preventDefault();
+                    menu.style.display = 'none';
+                    openLocalWishlistGallery();
+                };
+
+                if (showRemove) {
+                    dropdownWrap.querySelector('.uiwl-opt-remove').onclick = (e) => {
+                        e.preventDefault();
+                        deleteFromUiwlDb(appId);
+                        renderActionState('not_in_wishlist');
+                    };
+                }
+
+                wrapper.appendChild(dropdownWrap);
             }
 
             function renderActionState(state) {
@@ -22883,6 +23390,7 @@ if (headerCtn) {
                             <span><img src="https://store.fastly.steamstatic.com/public/images/v6/ico/ico_selected.png" border="0"> В библиотеке</span>
                         </div>
                     `;
+                    attachDropdownMenu(wrapper, { showRemove: false });
                 }
                 else if (state === 'loading') {
                     wrapper.innerHTML = `
@@ -22893,39 +23401,18 @@ if (headerCtn) {
                 }
                 else if (state === 'in_wishlist') {
                     wrapper.innerHTML = `
-                        <a href="#" class="btnv6_blue_hoverfade btn_medium queue_btn_active add_to_wishlist" id="uiwl-remove-btn" title="Удалить из локального списка желаемого" style="border-top-right-radius: 0; border-bottom-right-radius: 0;">
+                        <a href="#" class="btnv6_blue_hoverfade btn_medium queue_btn_active add_to_wishlist" id="uiwl-remove-btn" title="Удалить из локального списка желаемого">
                             <span><img src="https://store.fastly.steamstatic.com/public/images/v6/ico/ico_selected.png" border="0"> В желаемом</span>
                         </a>
-                        <div class="queue_control_button queue_btn_menu" id="uiwl-dropdown-trigger" style="margin: 0; border-top-left-radius: 0; border-bottom-left-radius: 0;">
-                            <div class="queue_menu_arrow queue_btn_active btn_medium" style="height: 32px; display: flex; align-items: center;">
-                                <span><img src="https://store.fastly.steamstatic.com/public/images/v6/btn_arrow_down_padded.png"></span>
-                            </div>
-                            <div class="uiwl-dropdown" id="uiwl-dropdown-menu">
-                                <a href="#" id="uiwl-view-gallery">Управление недоступным желаемым</a>
-                                <a href="#" id="uiwl-remove-btn-dropdown">Удалить из списка</a>
-                            </div>
-                        </div>
                     `;
 
-                    const handleRemove = (e) => {
+                    wrapper.querySelector('#uiwl-remove-btn').onclick = (e) => {
                         e.preventDefault();
-                        uiwl_db = deleteFromUiwlDb(appId);
+                        deleteFromUiwlDb(appId);
                         renderActionState('not_in_wishlist');
                     };
 
-                    wrapper.querySelector('#uiwl-remove-btn').onclick = handleRemove;
-                    wrapper.querySelector('#uiwl-remove-btn-dropdown').onclick = handleRemove;
-
-                    wrapper.querySelector('#uiwl-view-gallery').onclick = (e) => {
-                        e.preventDefault();
-                        openLocalWishlistGallery();
-                        document.getElementById('uiwl-dropdown-menu').style.display = 'none';
-                    };
-
-                    const trigger = wrapper.querySelector('#uiwl-dropdown-trigger');
-                    const menu = wrapper.querySelector('#uiwl-dropdown-menu');
-                    trigger.onmouseenter = () => menu.style.display = 'block';
-                    trigger.onmouseleave = () => menu.style.display = 'none';
+                    attachDropdownMenu(wrapper, { showRemove: true });
                 }
                 else if (state === 'not_in_wishlist') {
                     wrapper.innerHTML = `
@@ -22936,54 +23423,52 @@ if (headerCtn) {
 
                     wrapper.querySelector('#uiwl-add-btn').onclick = (e) => {
                         e.preventDefault();
-                        const appName = document.querySelector('#appHubAppName')?.textContent.trim() || `App ${appId}`;
-                        const headerUrl = document.querySelector('.game_header_image_full')?.src || `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${appId}/header.jpg`;
-
-                        uiwl_db = saveToUiwlDb(appId, {
-                            name: appName,
-                            headerUrl: headerUrl,
+                        const { name, headerUrl } = getAppMetaFromPage();
+                        saveToUiwlDb(appId, {
+                            name,
+                            headerUrl,
                             addedAt: Date.now()
                         });
-
                         renderActionState('in_wishlist');
                     };
+
+                    attachDropdownMenu(wrapper, { showRemove: false });
                 }
             }
 
             const userData = await getRealUserData();
-
-            if (!userData || !userData.rgOwnedApps) return;
+            if (!isUserLoggedIn(userData)) return;
 
             if (loginPromptP) loginPromptP.style.display = 'none';
 
             if (userData.rgOwnedApps.includes(appId)) {
+                deleteFromUiwlDb(appId);
                 renderActionState('in_library');
 
-                uiwl_db = deleteFromUiwlDb(appId);
-
-                if (userData.rgWishlist && userData.rgWishlist.includes(appId)) {
+                if (Array.isArray(userData.rgWishlist) && userData.rgWishlist.includes(appId)) {
                     await removeFromOfficialWishlist(appId);
                 }
                 return;
             }
 
-            if (userData.rgWishlist && userData.rgWishlist.includes(appId)) {
+            if (Array.isArray(userData.rgWishlist) && userData.rgWishlist.includes(appId)) {
                 renderActionState('loading');
-                const success = await removeFromOfficialWishlist(appId);
 
-                if (success) {
-                    const appName = document.querySelector('#appHubAppName')?.textContent.trim() || `App ${appId}`;
-                    const headerUrl = document.querySelector('.game_header_image_full')?.src || `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${appId}/header.jpg`;
-
-                    uiwl_db = saveToUiwlDb(appId, {
-                        name: appName,
-                        headerUrl: headerUrl,
+                const currentDb = getUiwlDb();
+                if (!currentDb[appId]) {
+                    const { name, headerUrl } = getAppMetaFromPage();
+                    saveToUiwlDb(appId, {
+                        name,
+                        headerUrl,
                         addedAt: Date.now()
                     });
                 }
+
+                await removeFromOfficialWishlist(appId);
                 renderActionState('in_wishlist');
             } else {
-                renderActionState(uiwl_db[appId] ? 'in_wishlist' : 'not_in_wishlist');
+                const currentDb = getUiwlDb();
+                renderActionState(currentDb[appId] ? 'in_wishlist' : 'not_in_wishlist');
             }
 
         })();
