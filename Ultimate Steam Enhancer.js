@@ -1,13 +1,12 @@
 // ==UserScript==
 // @name         Ultimate Steam Enhancer
 // @namespace    https://store.steampowered.com/
-// @version      2.1.9.6
+// @version      2.1.9.7
 // @description  Добавляет множество функций для улучшения взаимодействия с магазином и сообществом (Полный список на странице скрипта)
 // @author       0wn3df1x
 // @contributor  cmrd-a
 // @license      MIT
 // @require      https://code.jquery.com/jquery-3.6.0.min.js
-// @require      https://cdnjs.cloudflare.com/ajax/libs/noUiSlider/15.7.1/nouislider.min.js
 // @require      https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js
 // @require      https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0/dist/chartjs-plugin-datalabels.min.js
 // @require      https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js
@@ -40,6 +39,7 @@
 // @connect      steammachine.ru
 // @connect      playo.ru
 // @connect      steampay.com
+// @connect      gamazavr.com
 // @connect      gabestore.ru
 // @connect      static.gabestore.ru
 // @connect      gamersbase.store
@@ -48,7 +48,6 @@
 // @connect      cdn-resize.enaza.games
 // @connect      cdn-static.enaza.games
 // @connect      gamesforfarm.com
-// @connect      shared.fastly.steamstatic.com
 // @connect      i.imgur.com
 // @connect      zaka-zaka.com
 // @connect      images.zaka-zaka.com
@@ -89,6 +88,60 @@
 
     const FALLBACK_REGIONS = ['us', 'ch', 'kz', 'jp'];
 
+    const USE_NAMED_ENTITIES = {
+        amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+        copy: '©', reg: '®', trade: '™', mdash: '—', ndash: '–',
+        hellip: '…', laquo: '«', raquo: '»', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“'
+    };
+
+    function useUnescapeHtml(raw) {
+        if (raw === null || raw === undefined) return '';
+        const str = String(raw);
+        if (!str || !str.includes('&')) return str;
+        return str.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (match, entity) => {
+            if (entity.startsWith('#x') || entity.startsWith('#X')) {
+                const code = parseInt(entity.slice(2), 16);
+                return !isNaN(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+            }
+            if (entity.startsWith('#')) {
+                const code = parseInt(entity.slice(1), 10);
+                return !isNaN(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+            }
+            return USE_NAMED_ENTITIES[entity.toLowerCase()] ?? match;
+        });
+    }
+
+    function useResolveSteamAssetUrl(assets, dir, id, assetKey) {
+        const filename = assets?.[assetKey];
+        if (!filename || typeof filename !== 'string') return null;
+        if (/^https?:\/\//i.test(filename)) return filename;
+        const fmt = assets?.asset_url_format;
+        if (fmt && typeof fmt === 'string' && fmt.includes('${FILENAME}')) {
+            const rel = fmt.replace('${FILENAME}', filename).replace(/^\/+/, '');
+            return `https://shared.cloudflare.steamstatic.com/store_item_assets/${rel}`;
+        }
+        return `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/${dir}/${id}/${filename}`;
+    }
+
+    function useBuildSteamAssetUrl(assets, dir, id, assetKey, fallbackFile = 'header.jpg') {
+        return (
+            useResolveSteamAssetUrl(assets, dir, id, assetKey) ||
+            `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/${dir}/${id}/${fallbackFile}`
+        );
+    }
+
+    function useResolveStoredHeaderUrl(appid, storedHeader) {
+        if (storedHeader) {
+            if (/^https?:\/\//i.test(storedHeader)) return storedHeader;
+            return `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${appid}/${storedHeader}`;
+        }
+        return `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${appid}/header.jpg`;
+    }
+
+    function useHasNonEmpty(v) {
+        return Array.isArray(v) ? v.length > 0 : Boolean(v);
+    }
+
     function isSteamDomain(hostname) {
         if (!hostname) return false;
         const lower = hostname.toLowerCase();
@@ -118,10 +171,19 @@
         });
     }
 
-    function injectPageAndRunModules(responseText) {
+    function injectPageAndRunModules(responseText, targetUrl) {
         try {
             window.stop();
         } catch (e) {}
+
+        if (targetUrl) {
+            try {
+                const targetUrlObj = new URL(targetUrl, window.location.href);
+                if (targetUrlObj.origin === window.location.origin && targetUrlObj.href !== window.location.href) {
+                    history.pushState({ useIncognito: true }, '', targetUrlObj.href);
+                }
+            } catch (e) {}
+        }
 
         const injectionScript = `
             <script type="text/javascript">
@@ -132,7 +194,6 @@
                 window.addEventListener('DOMContentLoaded', () => {
                     window.USE_unlocked_page_ready = true;
                     window.IS_USE_INCOGNITO = true;
-                    console.log('[U.S.E. Injected Script] DOMContentLoaded сработал, страница готова.');
                 });
             </script>
         `;
@@ -173,13 +234,12 @@
                     }
 
                     try {
-                        const targetUrl = new URL(link.href, window.location.href);
+                        const nextUrl = new URL(link.href, window.location.href);
 
-                        if (isSteamDomain(targetUrl.hostname)) {
-                            console.log('[U.S.E.] Intercepted incognito navigation to:', targetUrl.href);
+                        if (isSteamDomain(nextUrl.hostname) && nextUrl.origin === window.location.origin) {
                             event.preventDefault();
                             event.stopPropagation();
-                            loadPageIncognito(targetUrl.href);
+                            loadPageIncognito(nextUrl.href);
                         }
                     } catch (e) {
                         console.error("[U.S.E.] Error parsing intercepted link:", e);
@@ -189,18 +249,26 @@
         };
         document.addEventListener('click', unsafeWindow.USE_incognitoClickListener, true);
 
+        if (unsafeWindow.USE_incognitoPopStateListener) {
+            window.removeEventListener('popstate', unsafeWindow.USE_incognitoPopStateListener);
+        }
+        unsafeWindow.USE_incognitoPopStateListener = function() {
+            if (window.IS_USE_INCOGNITO) {
+                loadPageIncognito(window.location.href);
+            }
+        };
+        window.addEventListener('popstate', unsafeWindow.USE_incognitoPopStateListener);
+
         const maxRetries = 40;
         let retries = 0;
         const readyCheckInterval = setInterval(() => {
             if (unsafeWindow.USE_unlocked_page_ready) {
                 clearInterval(readyCheckInterval);
-                console.log('[U.S.E. Userscript] Обнаружен сигнал готовности от новой страницы. Запускаем модули USE.');
                 setTimeout(runUSEModules, 250);
             } else {
                 retries++;
                 if (retries > maxRetries) {
                     clearInterval(readyCheckInterval);
-                    console.error('[U.S.E.] Время ожидания готовности страницы истекло. Пытаюсь запустить модули вслепую...');
                     setTimeout(runUSEModules, 250);
                 }
             }
@@ -227,9 +295,10 @@
             const trailers = (props.trailers || []).map(t => ({
                 type: 'video',
                 title: t.title || 'Трейлер',
-                thumb: t.thumbnail,
-                poster: t.poster,
-                hls: t.hlsManifest
+                thumb: t.thumbnail || t.poster || '',
+                poster: t.poster || t.thumbnail || '',
+                hls: String(t.hlsManifest || t.hls_manifest || t.hls || (typeof t.manifest === 'string' && t.manifest.includes('.m3u8') ? t.manifest : '') || ''),
+                direct: String(t.mp4Manifest || t.mp4_hd || t.mp4_sd || t.mp4 || t.webm_hd || t.webm_sd || t.webm || t.microtrailer || t.video?.mp4_hd || t.video?.mp4_sd || t.video?.webm_hd || '')
             }));
 
             const screenshots = (props.screenshots || []).map(s => ({
@@ -333,8 +402,15 @@
                         activeHls = new Hls({ enableWorker: false });
                         activeHls.loadSource(item.hls);
                         activeHls.attachMedia(video);
+                        activeHls.on(Hls.Events.MANIFEST_PARSED, () => {
+                            video.play().catch(() => {});
+                        });
                     } else if (item.hls && video.canPlayType('application/vnd.apple.mpegurl')) {
                         video.src = item.hls;
+                        video.play().catch(() => {});
+                    } else if (item.direct) {
+                        video.src = item.direct;
+                        video.play().catch(() => {});
                     }
                 } else {
                     const img = document.createElement('img');
@@ -449,8 +525,10 @@
         const html = response.responseText || '';
 
         const isRegionBlocked = html.includes('Данный товар недоступен в вашем регионе')
+                             || html.includes('Данный контент недоступен в вашем регионе')
                              || html.includes('is not available in your country')
                              || html.includes('This item is currently unavailable in your region')
+                             || html.includes('This content is currently unavailable in your region')
                              || html.includes('Этот центр сообщества недоступен в вашем регионе')
                              || html.includes('This Community Hub is not available in your region');
         if (isRegionBlocked) {
@@ -473,7 +551,8 @@
             } catch (e) {}
         }
 
-        if (targetUrlObj.pathname.includes('/app/') && html.includes('home.js')) {
+        const storeCheckPaths = ['/app/', '/bundle/', '/sub/'];
+        if (storeCheckPaths.some(p => targetUrlObj.pathname.includes(p)) && html.includes('home.js')) {
             return { ok: false, reason: 'home_page_html' };
         }
 
@@ -519,7 +598,7 @@
                 }
 
                 statusElement.textContent = `Успешно! Загрузка страницы из региона [${regionCode.toUpperCase()}]...`;
-                injectPageAndRunModules(pageResponse.responseText);
+                injectPageAndRunModules(pageResponse.responseText, targetUrl);
                 success = true;
                 return;
 
@@ -618,26 +697,37 @@
         const isIncognitoModeEnabled = GM_getValue('use_incognito_mode_enabled', true);
         let blockDetected = false;
 
-        const russianStoreLockMessage = 'Данный товар недоступен в вашем регионе';
-        const englishStoreLockMessage = 'This item is currently unavailable in your region';
-        const russianCommunityLockMessage = 'Этот центр сообщества недоступен в вашем регионе';
-        const englishCommunityLockMessage = 'This Community Hub is not available in your region';
-        if (isIncognitoModeEnabled && window.location.hostname === 'store.steampowered.com' && window.location.pathname.includes('/app/')) {
-            const errorBox = document.getElementById('error_box');
-            if (errorBox && (errorBox.innerText.includes(russianStoreLockMessage) || errorBox.innerText.includes(englishStoreLockMessage))) {
-                console.log('[U.S.E.] Store page region lock detected. Starting bypass...');
-                blockDetected = true;
+        const lockMarkers = [
+            'Данный товар недоступен в вашем регионе',
+            'Данный контент недоступен в вашем регионе',
+            'This item is currently unavailable in your region',
+            'This content is currently unavailable in your region',
+            'Этот центр сообщества недоступен в вашем регионе',
+            'This Community Hub is not available in your region',
+            'недоступен в вашем регионе',
+            'unavailable in your region',
+            'not available in your country'
+        ];
+
+        const path = window.location.pathname;
+        const host = window.location.hostname;
+        const storePaths = ['/app/', '/bundle/', '/sub/', '/publisher/', '/developer/', '/franchise/', '/curator/'];
+        const communityPaths = ['/app/', '/sharedfiles/filedetails/', '/workshop/', '/games/'];
+
+        if (isIncognitoModeEnabled && host === 'store.steampowered.com' && storePaths.some(p => path.includes(p))) {
+            const errorEl = document.querySelector('#error_box, .error_ctn, .page_content .error');
+            if (errorEl) {
+                const txt = errorEl.innerText || '';
+                if (lockMarkers.some(marker => txt.includes(marker))) {
+                    blockDetected = true;
+                }
             }
-        }
-        else if (isIncognitoModeEnabled && window.location.hostname.includes('steamcommunity.com')) {
-            if (window.location.pathname.includes('/app/') || window.location.pathname.includes('/sharedfiles/filedetails/')) {
-                const messageBox = document.querySelector('.error_ctn #message h3');
-                if (messageBox) {
-                    const messageText = messageBox.innerText;
-                    if (messageText.includes(russianCommunityLockMessage) || messageText.includes(englishCommunityLockMessage)) {
-                         console.log(`[U.S.E.] Community/Sharedfile region lock detected (${window.location.pathname}). Starting bypass...`);
-                         blockDetected = true;
-                    }
+        } else if (isIncognitoModeEnabled && host.includes('steamcommunity.com') && communityPaths.some(p => path.includes(p))) {
+            const messageEl = document.querySelector('.error_ctn #message h3, #message h3, #error_box');
+            if (messageEl) {
+                const txt = messageEl.innerText || '';
+                if (lockMarkers.some(marker => txt.includes(marker))) {
+                    blockDetected = true;
                 }
             }
         }
@@ -674,6 +764,7 @@
         stelicasRoulette: true, //Скрипт для выбора случайной игры из ваших коллекций с помощью Stelicas и рулетки на странице вашей активности Steam | https://steamcommunity.com/my/
         Sledilka: true, // Скрипт для получения уведомлений об изменении дат/статуса игр (вишлист/библиотека) и показа календаря релизов | Глобально
         wishlistGiftHelper: true, // Скрипт для проверки возможности отправки подарка из списка желаемого друзьям в других странах | https://steamcommunity.com/my/wishlist/
+        smartCart: true, // Модуль «Умная корзина»: оптимизация корзины, синергии с желаемым, Домино и Скрудж | https://store.steampowered.com/cart/
         RuRegionalPriceAnalyzer: true, // Скрипт для страницы игры (Анализатор цен; цена РФ vs рекомендованная; рейтинг цен) | https://store.steampowered.com/app/*
         picsRestrictionCheck: false, // Скрипт для проверки региональных ограничений (требует локальный сервер) | https://store.steampowered.com/app/*
         picsTargetRegion: 'RU',
@@ -694,7 +785,7 @@
 	const useDefaultSettings = {
 	    gamePage: true, hltbData: true, friendsPlaytime: true, earlyaccdata: true, zogInfo: true, pageGiftHelper: true, ExternalLinksEnhancer: true,
 	    salesMaster: true, picsRestrictionCheck: false, picsTargetRegion: 'RU', catalogInfo: true, newsFilter: true,
-	    Kaznachei: true, homeInfo: true, Sledilka: true, wishlistGiftHelper: true, stelicasRoulette: true, RuRegionalPriceAnalyzer: true,
+	    Kaznachei: true, homeInfo: true, Sledilka: true, wishlistGiftHelper: true, smartCart: true, stelicasRoulette: true, RuRegionalPriceAnalyzer: true,
 	    autoExpandHltb: false, autoLoadReviews: false, toggleEnglishLangInfo: false, accountIgnoredCleaner: true, gameNotes: true,
         salesMasterAutoSearch: false, salesMasterAutoInsertTitle: true,
         incognitoModeEnabled: true, showIncognitoButton: false, incognitoDefaultRegion: 'US', incognitoWishlist: true, WidgetFixer: true
@@ -777,7 +868,7 @@
                              <li>При щелчке по строке "Русские" открывается окно с актуальными <strong>русскоязычными обзорами</strong> для этой игры.</li>
                              <img src="https://i.imgur.com/MOEyAlM.png" alt="Пример индикаторов и обзоров 2" style="max-width: 90%; height: auto; margin-top: 10px; display: block; margin-left: auto; margin-right: auto; border: 1px solid #333;">
                              <hr style="border: none; border-top: 1px solid #444a52; margin: 1.5em 0;">
-                             <li>При щелчке по строке "Тотальные" открывается окно <strong>"Глобальный монитор обзоров"</strong>. Этот инструмент позволяет собрать (по кнопке "Собрать") и визуализировать статистику обзоров по <strong>27 языкам</strong> Steam. Он показывает таблицу с рейтингом языков по количеству обзоров и доле в общей массе, а также интерактивную круговую диаграмму для наглядного представления.</li>
+                             <li>При щелчке по строке "Тотальные" открывается окно <strong>"Глобальный монитор обзоров"</strong>. Этот инструмент позволяет собрать (по кнопке "Собрать") и визуализировать статистику обзоров по <strong>29 языкам</strong> Steam. Он показывает таблицу с рейтингом языков по количеству обзоров и точной доле в общей массе (вплоть до 0.001% для редких языков), а также интерактивную круговую диаграмму.</li>
                              <img src="https://i.imgur.com/2azVyAW.png" alt="Пример индикаторов и обзоров 3" style="max-width: 90%; height: auto; margin-top: 10px; display: block; margin-left: auto; margin-right: auto; border: 1px solid #333;">
                         </ul>
                     </li>
@@ -786,6 +877,22 @@
                     <p style="margin: 0 0 5px 0; font-weight: bold; color: #FFB300;">⚠️ Важное замечание о зависимостях:</p>
                     <p style="margin: 0; color: #c6d4df;">Отключение этого модуля приведет к автоматическому отключению или нарушению корректной работы модулей «Время прохождения (HLTB)», «Русификаторы (ZOG)» и «Время друзей / Глобальные достижения», так как они критически зависят от его функционала по отображению элементов на странице игры.</p>
                 </div>
+            `
+        },
+        hltbData: {
+            category: 'gamePage',
+            label: "Время прохождения (HLTB)",
+            title: "Время прохождения игры (HowLongToBeat)",
+            details: `
+                <p><strong>Что делает:</strong> Добавляет компактный раскрывающийся блок <strong>HLTB</strong> справа от шапки игры на странице магазина.</p>
+                <p>При нажатии (или автоматически, если включена опция «Авто-раскрытие HLTB») скрипт запрашивает данные с сайта <strong>HowLongToBeat.com</strong> и показывает среднее время прохождения:</p>
+                <ul>
+                    <li><strong>Только сюжет</strong> (Main Story).</li>
+                    <li><strong>Сюжет + доп.</strong> (Main + Sides).</li>
+                    <li><strong>Комплеционист</strong> (Completionist / 100%).</li>
+                    <li><strong>Все стили</strong> (All Styles) с количеством проголосовавших игроков.</li>
+                </ul>
+                <p>Если на странице указано русское название и по нему ничего не найдено, модуль автоматически запрашивает оригинальное английское название через Steam API и повторяет поиск. При совпадении ≥92% результат открывается сразу с возможностью переключиться на другие варианты.</p>
             `
         },
         RuRegionalPriceAnalyzer: {
@@ -828,7 +935,7 @@
                     <li>Список доступных русификаторов. Каждая запись является ссылкой на соответствующий файл/страницу на ZOG.</li>
                     <li>Если переводы не найдены, выводится соответствующее сообщение.</li>
                 </ul>
-                <p>Поиск происходит в <strong>реальном времени</strong>. Скрипт автоматически определяет название игры, выполняет поиск по алфавитному указателю на ZoneOfGames.ru и предлагает вам выбрать наиболее точное совпадение.</p>
+                <p>Скрипт автоматически определяет оригинальное английское название игры, ищет её по алфавитному указателю ZoneOfGames.ru (включая раздел игр на цифры и спецсимволы) и <strong>кэширует страницы каталога на 24 часа</strong> для мгновенных повторных открытий. При совпадении ≥94% список переводов открывается сразу (с кнопкой «Другие» для выбора альтернатив), а кнопка <strong>⟳</strong> в заголовке блока позволяет принудительно обновить данные без кэша.</p>
                 <img src="https://i.imgur.com/XgAVWAp.png" alt="Пример ZOG 21" style="max-width: 90%; height: auto; margin-top: 10px; display: block; margin-left: auto; margin-right: auto; border: 1px solid #333;">
             `
         },
@@ -841,7 +948,8 @@
                 <img src="https://i.imgur.com/xqwaWXZ.png" alt="Пример Агрегатора 1" style="max-width: 90%; height: auto; margin-top: 10px; display: block; margin-left: auto; margin-right: auto; border: 1px solid #333;">
                 <br><p><strong>Возможности окна агрегатора:</strong></p>
                 <ul>
-                    <li>Отображение предложений из магазинов: SteamBuy, Playo, SteamPay, Gabestore, GamersBase, GamesForFarm, Gamazavr, GameRay, KupiKod, KeysForGamers, Zaka-zaka, Buka, GGSEL, Plati.Market, МТС Fog Play и текущей страницы Steam.</li>
+                    <li>Отображение предложений из магазинов: SteamBuy, Playo, SteamPay, Gabestore, GamersBase, GamesForFarm, Gamazavr, GameRay, KupiKod, KeysForGamers, Zaka-zaka, Buka, GGSEL, Plati.Market, МТС Fog Play, Sous-Buy, IGM.gg, Ростелеком, Gamers Hub и текущей страницы Steam.</li>
+                    <li>Автоматическое определение оригинального английского названия игры через Steam API для более точного поиска по магазинам (с возможностью ручной правки) и подсказка <strong>⚠️</strong> при JS-проверке Qrator на IGM.gg.</li>
                     <li>Сохранение всех настроек фильтров, сортировки и списка исключений между сессиями.</li>
                     <li>
                         <strong>Выбор издания для поиска:</strong> Кнопка редактирования запроса (✎) открывает окно, где можно выбрать конкретное издание или DLC для поиска. Это позволяет находить цены на определённую версию игры, отсекая лишнее. Вы также можете вручную скорректировать название, если считаете, что оно слишком длинное или содержит спецсимволы, мешающие поиску.
@@ -927,11 +1035,10 @@
                 <p><strong>Что делает:</strong> Добавляет кнопку "GIFT" в блок с кнопкой "В желаемое" на странице игры.</p>
                 <p>Нажатие открывает окно, где можно:</p>
                 <ul>
-                    <li>Выбрать регион друга из списка.</li>
-                    <li>Нажать "Узнать", чтобы запросить цену игры в этом регионе.</li>
-                    <li>Увидеть цену друга (сконвертированную в вашу валюту), процент разницы и вердикт (<span style="color:#77dd77; font-weight:bold;">Можно подарить</span> / <span style="color:#ff6961; font-weight:bold;">Нельзя подарить</span>), основанный на правилах Steam о разнице цен.</li>
+                    <li>Выбрать регион друга из списка и нажать «Узнать», чтобы получить цену игры в его регионе.</li>
+                    <li>Увидеть цену друга в его валюте и в пересчёте на вашу, а также расчёт итоговой стоимости по правилам Steam (если у друга дороже — спишется цена региона друга; если дешевле или равна — вы заплатите свою цену).</li>
+                    <li>При запущенном локальном сервере <strong>USEsteampics.exe</strong> дополнительно проверяются жёсткие блокировки пакета издателем (PICS), при которых подарок отправить невозможно.</li>
                 </ul>
-                <p>Использует те же механизмы получения цен и курсов валют, что и помощник для списка желаемого.</p>
                  <img src="https://i.imgur.com/28SdqlH.png" alt="Пример PageGiftHelper 1" style="max-width: 90%; height: auto; margin-top: 10px; display: block; margin-left: auto; margin-right: auto; border: 1px solid #333;">
                 `
         },
@@ -1077,6 +1184,12 @@
                     </li>
                     <img src="https://i.imgur.com/aEjRCRo.png" alt="Пример фильтра демо и плейтестов" style="max-width: 90%; height: auto; margin-top: 10px; display: block; margin-left: auto; margin-right: auto; border: 1px solid #333;">
                     <hr style="border: none; border-top: 1px solid #444a52; margin: 1.5em 0;">
+                    <li><strong>Обзоры и рейтинг:</strong>
+                        <ul>
+                            <li>Точные диапазоны по количеству обзоров и проценту положительных оценок прямо в правом сайдбаре поиска.</li>
+                        </ul>
+                    </li>
+                    <hr style="border: none; border-top: 1px solid #444a52; margin: 1.5em 0;">
                     <li><strong>Умные метки:</strong>
                         <ul>
                             <li>Добавляет кнопку «Настроить метки...», которая открывает модальное окно для тонкой фильтрации по меткам.</li>
@@ -1119,7 +1232,7 @@
                     <li>Первые 5 меток.</li>
                     <li>Краткое описание.</li>
                 </ul>
-                 <p>Данные загружаются через API Steam.</p>
+                <p>Также автоматически чинит незагружающиеся превью YouTube-роликов в ленте активности (подгружает миниатюру через прокси с резервным переключением и открытием видео по щелчку). Данные об играх загружаются батчами через API Steam.</p>
                  <img src="https://i.imgur.com/xE75iU8.png" alt="Пример Инфо в Ленте" style="max-width: 90%; height: auto; margin-top: 10px; display: block; margin-left: auto; margin-right: auto; border: 1px solid #333;">
            `
         },
@@ -1166,7 +1279,7 @@
                 <ul>
                     <li>Таблицу с историей продаж по годам:
                         <ul>
-                            <li>Общая сумма продаж за год (в рублях).</li>
+                            <li>Общая сумма продаж за год (в валюте вашего аккаунта Steam).</li>
                             <li>Примерная сумма, полученная разработчиком игры.</li>
                             <li>Примерная сумма, полученная Valve.</li>
                         </ul>
@@ -1198,16 +1311,17 @@
                                     <li style="margin-bottom: 0.3em;"><strong>Список желаемого / Библиотека:</strong> Позволяют включать/отключать проверку для каждой из секций.</li>
                                     <li style="margin-bottom: 0.3em;"><strong>Перепроверять игры с русским:</strong> <em>(Опция для Библиотеки)</em>. По умолчанию включена. Если её <strong>отключить</strong>, скрипт пропустит проверку игр, для которых уже известно о наличии <strong>любой</strong> русской локализации. Это значительно ускоряет повторные обновления.</li>
                                     <li style="margin-bottom: 0.3em;"><strong>...только без полной локализации:</strong> <em>(Доступна, если предыдущая опция отключена)</em>. Если включить, то из повторной проверки будут исключаться только игры с <strong>полной</strong> локализацией (интерфейс+озвучка+субтитры). Игры с частичным переводом продолжат проверяться.</li>
+                                    <li style="margin-bottom: 0.3em;"><strong>Автообновление в фоне:</strong> Позволяет автоматически запускать проверку раз в 12 или 24 часа.</li>
                                 </ul>
                             </li>
                             <li style="margin-bottom: 0.5em;">Список изменений:
                                 <ul style="margin-top: 0.5em; margin-left: 15px; list-style-type: square;">
-                                    <li style="margin-bottom: 0.3em;"><strong>Список желаемого:</strong> Изменение даты выхода, статуса раннего доступа, русского языка, а также появление или завершение демо-версий и плейтестов (работает как для официального, так и для локального списка).</li>
-                                    <li style="margin-bottom: 0.3em;"><strong>Библиотека:</strong> Выход игры из раннего доступа, появление/изменение русского языка (и тип локализации).</li>
+                                    <li style="margin-bottom: 0.3em;"><strong>Список желаемого:</strong> Изменение даты выхода, статуса раннего доступа, русского языка, появление или скрытие демо-версий и плейтестов, а также снятие игры с продажи / возврат в магазин (работает и для официального, и для локального списка).</li>
+                                    <li style="margin-bottom: 0.3em;"><strong>Библиотека:</strong> Выход игры из раннего доступа, появление/изменение русского языка (и тип локализации), снятие с продажи / возврат в магазин.</li>
                                 </ul>
                             </li>
-                            <li style="margin-bottom: 0.5em;">Кнопки для отметки уведомления как прочитанного (конверт) или удаления (крестик).</li>
-                            <li style="margin-bottom: 0.5em;">Кнопка "Очистить" для удаления всех уведомлений.</li>
+                            <li style="margin-bottom: 0.5em;">Фильтрация уведомлений по типу/источнику (включая «Непрочитанные») и быстрый поиск по названию или AppID.</li>
+                            <li style="margin-bottom: 0.5em;">Кнопки отметки уведомления прочитанным (конверт), удаления (крестик), «✓ Все» (отметить всё прочитанным) и «Очистить».</li>
                             <li style="margin-bottom: 0.5em;">Кнопка "Календарь".</li>
                             <li style="margin-bottom: 0.5em;">Кнопка "Хранилище" для очистки сохраненных данных.</li>
                         </ul>
@@ -1225,6 +1339,7 @@
                                 </ul>
                             </li>
                             <li style="margin-bottom: 0.5em;">Для игр с примерной датой (месяц, квартал, год) отображается подсказка при наведении.</li>
+                            <li style="margin-bottom: 0.5em;">Кнопка <strong>«Экспорт .ics»</strong> позволяет выгрузить видимые релизы в календарь (Google Calendar, Outlook, Apple Calendar).</li>
                             <li style="margin-bottom: 0.5em;">Позволяет подгружать следующие месяцы кнопкой внизу календаря.</li>
                         </ul>
                    </li>
@@ -1278,6 +1393,39 @@
                         </ul>
                     </li>
                 </ol>
+            `
+        },
+        smartCart: {
+            category: 'news_wishlist',
+            label: "Умная корзина (/cart/)",
+            title: "Умная корзина — оптимизатор покупок и списка желаемого (/cart/)",
+            details: `
+                <p><strong>Что делает:</strong> Добавляет кнопку <strong>«🧠 Умная корзина — найти выгоднее»</strong> под кнопкой оплаты на странице корзины Steam (<a href="https://store.steampowered.com/cart/" target="_blank" style="color:#67c1f5;">store.steampowered.com/cart/</a>).</p>
+                <p>Модуль учитывает уже купленные игры в вашей библиотеке, персональные цены наборов формата «Соберите полную коллекцию» и автоматически подстраивается под валюту вашего региона Steam.</p>
+                <p><strong>Внутри три вкладки:</strong></p>
+                <ul>
+                    <li style="margin-bottom: 0.7em;"><strong>Текущая корзина:</strong> разворачивает товары «Для моего аккаунта» (подарки друзьям не трогает) и ищет самую дешёвую комбинацию — через другие наборы или 2-шаговое «Домино».
+                        <img src="https://cdn.jsdelivr.net/gh/0wn3dg0d/Bibliotekarsha@main/assets/screenshots/smart-cart-current.jpg" alt="Умная корзина — текущая корзина" style="max-width: 90%; height: auto; margin-top: 10px; display: block; margin-left: auto; margin-right: auto; border: 1px solid #333;">
+                    </li>
+                    <hr style="border: none; border-top: 1px solid #444a52; margin: 1.5em 0;">
+                    <li style="margin-bottom: 0.7em;"><strong>➕ Добрать к корзине:</strong> ищет наборы, объединяющие игры из корзины с вашим списком желаемого, и честно сравнивает общий бандл против лучших соло-цен (вразбивку или через «Домино»).
+                        <img src="https://cdn.jsdelivr.net/gh/0wn3dg0d/Bibliotekarsha@main/assets/screenshots/smart-cart-upsell.jpg" alt="Умная корзина — добрать к корзине" style="max-width: 90%; height: auto; margin-top: 10px; display: block; margin-left: auto; margin-right: auto; border: 1px solid #333;">
+                    </li>
+                    <hr style="border: none; border-top: 1px solid #444a52; margin: 1.5em 0;">
+                    <li style="margin-bottom: 0.7em;"><strong>Оптимизатор желаемого (три подрежима):</strong>
+                        <ul>
+                            <li><em>Кластеры (Вместе vs Вразбивку):</em> находит связки игр из желаемого в общих наборах и показывает лучший способ их забрать (бандлом, вразбивку или через «Домино» в 2 захода).
+                                <img src="https://cdn.jsdelivr.net/gh/0wn3dg0d/Bibliotekarsha@main/assets/screenshots/smart-cart-clusters.jpg" alt="Умная корзина — кластеры" style="max-width: 90%; height: auto; margin-top: 10px; display: block; margin-left: auto; margin-right: auto; border: 1px solid #333;">
+                            </li>
+                            <li><em>Соло-минимумы:</em> одиночные игры из желаемого, которые дешевле купить через набор с уже купленными играми.
+                                <img src="https://cdn.jsdelivr.net/gh/0wn3dg0d/Bibliotekarsha@main/assets/screenshots/smart-cart-solo.jpg" alt="Умная корзина — соло-минимумы" style="max-width: 90%; height: auto; margin-top: 10px; display: block; margin-left: auto; margin-right: auto; border: 1px solid #333;">
+                            </li>
+                            <li><em>Скрудж (бюджет):</em> подбирает оптимальную корзину из желаемого под заданный бюджет с целью «Макс. экономия» или «Макс. игр» и добавляет всю подборку в корзину одной кнопкой.
+                                <img src="https://cdn.jsdelivr.net/gh/0wn3dg0d/Bibliotekarsha@main/assets/screenshots/smart-cart-scrooge.jpg" alt="Умная корзина — режим Скрудж" style="max-width: 90%; height: auto; margin-top: 10px; display: block; margin-left: auto; margin-right: auto; border: 1px solid #333;">
+                            </li>
+                        </ul>
+                    </li>
+                </ul>
             `
         },
         wishlistGiftHelper: {
@@ -1853,6 +2001,204 @@
         const existingModal = document.getElementById('useSettingsModal');
         if (existingModal) existingModal.remove();
 
+        const USE_BACKUP_GM_KEYS = [
+            'useSettings',
+            'use_incognito_button_enabled',
+            'use_incognito_mode_enabled',
+            'use_incognito_default_region',
+            'use_hiddenNewsData_v4',
+            'use_newsfilter_panel_position',
+            'USE_Sledilka_notifications',
+            'USE_Sledilka_wishlistGameData',
+            'USE_Sledilka_ownedAppsData',
+            'USE_Sledilka_ownedCheckedV2',
+            'USE_Sledilka_lastUpdateWishlist',
+            'USE_Sledilka_lastUpdateLibrary',
+            'USE_Sledilka_updateSettings',
+            'USE_Sledilka_migrated_v2_from_wishlistTracker',
+            'use_incognito_wishlist_db_v1',
+            'use_game_notes_db_v2',
+            'wgh_filters_v2',
+            'salesMaster_v1_exclusions',
+            'salesMaster_v1_filters',
+            'salesMaster_v1_sort',
+            'salesMaster_v1_currencyMode',
+            'salesMaster_hideUsdWarning',
+            'sm_igmgg_use_subscription_price'
+        ];
+
+        const exportAllUseData = () => {
+            const gmPayload = {};
+            USE_BACKUP_GM_KEYS.forEach(key => {
+                const val = GM_getValue(key, undefined);
+                if (val !== undefined) {
+                    gmPayload[key] = val;
+                }
+            });
+
+            const localPayload = {};
+            const rpaBase = localStorage.getItem('rpa_base_currency');
+            if (rpaBase) localPayload.rpa_base_currency = rpaBase;
+
+            const backupObj = {
+                meta: {
+                    script: 'Ultimate Steam Enhancer',
+                    version: (typeof GM_info !== 'undefined' && GM_info.script?.version) ? GM_info.script.version : '2.1.9.7',
+                    exportedAt: new Date().toISOString()
+                },
+                gm: gmPayload,
+                localStorage: localPayload
+            };
+
+            const blob = new Blob([JSON.stringify(backupObj, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            const dateStr = new Date().toISOString().slice(0, 10);
+            a.href = url;
+            a.download = `USE_Backup_${dateStr}.json`;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+        };
+
+        const showReloadBanner = () => {
+            const banner = document.getElementById('useSettingsReloadBanner');
+            if (banner) banner.style.display = 'flex';
+        };
+
+        const showUseBackupImportModal = () => {
+            const oldImport = document.getElementById('useBackupImportModal');
+            if (oldImport) oldImport.remove();
+
+            const importModal = document.createElement('div');
+            importModal.id = 'useBackupImportModal';
+            importModal.style.cssText = `
+                position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+                background-color: #1f2c3a; color: #c6d4df; padding: 25px;
+                border-radius: 5px; border: 1px solid #67c1f5;
+                box-shadow: 0 5px 30px rgba(0, 0, 0, 0.85); z-index: 10004;
+                width: 540px; max-width: 92vw; font-family: "Motiva Sans", Sans-serif, Arial; font-size: 13px;
+            `;
+
+            importModal.innerHTML = `
+                <h3 style="margin-top:0; color:#67c1f5; text-align:center; font-size:17px;">Импорт единого бэкапа U.S.E.</h3>
+                <p style="margin:0 0 12px 0; color:#9bb4c8; line-height:1.5;">Выберите файл <code>.json</code> или вставьте его содержимое ниже. Существующие ключи из бэкапа будут восстановлены.</p>
+                <div style="margin-bottom:12px;">
+                    <input type="file" id="useBackupFileInput" accept=".json" style="color:#c6d4df; font-size:13px;">
+                </div>
+                <textarea id="useBackupJsonTextarea" placeholder="Или вставьте JSON бэкапа сюда..." style="width:100%; height:150px; background:#101822; color:#c6d4df; border:1px solid #36485e; border-radius:3px; padding:8px; box-sizing:border-box; font-family:monospace; font-size:12px; resize:vertical;"></textarea>
+                <div id="useBackupPreviewInfo" style="margin-top:10px; padding:8px 10px; background:#15202d; border:1px solid #2a3f5a; border-radius:3px; color:#8f98a0; min-height:20px;">Ожидание данных...</div>
+                <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:16px;">
+                    <button id="useBackupCancelBtn" style="padding:8px 18px; background:#4a5562; color:#fff; border:none; border-radius:3px; cursor:pointer; font-weight:bold;">Отмена</button>
+                    <button id="useBackupApplyBtn" disabled style="padding:8px 18px; background:#67c1f5; color:#1b2838; border:none; border-radius:3px; cursor:pointer; font-weight:bold; opacity:0.5;">Восстановить</button>
+                </div>
+            `;
+
+            document.body.appendChild(importModal);
+
+            let parsedBackup = null;
+            const fileInput = importModal.querySelector('#useBackupFileInput');
+            const textarea = importModal.querySelector('#useBackupJsonTextarea');
+            const previewInfo = importModal.querySelector('#useBackupPreviewInfo');
+            const applyBtn = importModal.querySelector('#useBackupApplyBtn');
+
+            const parseAndValidate = (raw) => {
+                parsedBackup = null;
+                applyBtn.disabled = true;
+                applyBtn.style.opacity = '0.5';
+
+                if (!raw || !raw.trim()) {
+                    previewInfo.textContent = 'Ожидание данных...';
+                    previewInfo.style.color = '#8f98a0';
+                    return;
+                }
+
+                try {
+                    const obj = JSON.parse(raw);
+                    if (!obj || typeof obj !== 'object' || !obj.gm || typeof obj.gm !== 'object') {
+                        previewInfo.textContent = 'Неверный формат файла бэкапа U.S.E.';
+                        previewInfo.style.color = '#ff6961';
+                        return;
+                    }
+
+                    const validKeys = Object.keys(obj.gm).filter(k => USE_BACKUP_GM_KEYS.includes(k));
+                    if (validKeys.length === 0) {
+                        previewInfo.textContent = 'В файле не найдено поддерживаемых ключей U.S.E.';
+                        previewInfo.style.color = '#ff6961';
+                        return;
+                    }
+
+                    let notesCount = 0;
+                    try {
+                        if (obj.gm.use_game_notes_db_v2) {
+                            const notesObj = typeof obj.gm.use_game_notes_db_v2 === 'string'
+                                ? JSON.parse(obj.gm.use_game_notes_db_v2)
+                                : obj.gm.use_game_notes_db_v2;
+                            notesCount = Object.keys(notesObj || {}).length;
+                        }
+                    } catch (e) {}
+
+                    let incognitoWishCount = 0;
+                    try {
+                        if (obj.gm.use_incognito_wishlist_db_v1) {
+                            const wlObj = typeof obj.gm.use_incognito_wishlist_db_v1 === 'string'
+                                ? JSON.parse(obj.gm.use_incognito_wishlist_db_v1)
+                                : obj.gm.use_incognito_wishlist_db_v1;
+                            incognitoWishCount = Object.keys(wlObj || {}).length;
+                        }
+                    } catch (e) {}
+
+                    const hiddenNewsCount = Array.isArray(obj.gm.use_hiddenNewsData_v4) ? obj.gm.use_hiddenNewsData_v4.length : 0;
+                    const sledilkaNotifsCount = Array.isArray(obj.gm.USE_Sledilka_notifications) ? obj.gm.USE_Sledilka_notifications.length : 0;
+
+                    previewInfo.style.color = '#8cc540';
+                    previewInfo.innerHTML = `Готово к восстановлению (ключей: <b>${validKeys.length}</b>) | Заметок: <b>${notesCount}</b> | Лок. желаемое: <b>${incognitoWishCount}</b> | Скрытых новостей: <b>${hiddenNewsCount}</b> | Уведомлений: <b>${sledilkaNotifsCount}</b>`;
+                    parsedBackup = obj;
+                    applyBtn.disabled = false;
+                    applyBtn.style.opacity = '1';
+                } catch (e) {
+                    previewInfo.textContent = 'Ошибка разбора JSON.';
+                    previewInfo.style.color = '#ff6961';
+                }
+            };
+
+            fileInput.addEventListener('change', (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = (ev) => {
+                    textarea.value = ev.target.result;
+                    parseAndValidate(textarea.value);
+                };
+                reader.readAsText(file, 'UTF-8');
+            });
+
+            textarea.addEventListener('input', () => parseAndValidate(textarea.value));
+            importModal.querySelector('#useBackupCancelBtn').addEventListener('click', () => importModal.remove());
+
+            applyBtn.addEventListener('click', () => {
+                if (!parsedBackup) return;
+
+                USE_BACKUP_GM_KEYS.forEach(key => {
+                    if (Object.prototype.hasOwnProperty.call(parsedBackup.gm, key)) {
+                        GM_setValue(key, parsedBackup.gm[key]);
+                    }
+                });
+
+                if (parsedBackup.localStorage && parsedBackup.localStorage.rpa_base_currency) {
+                    localStorage.setItem('rpa_base_currency', parsedBackup.localStorage.rpa_base_currency);
+                }
+
+                useCurrentSettings = { ...useDefaultSettings, ...GM_getValue('useSettings', {}) };
+                Object.assign(scriptsConfig, useCurrentSettings);
+
+                importModal.remove();
+                createSettingsModal();
+                showReloadBanner();
+            });
+        };
+
         const modal = document.createElement('div');
         modal.id = 'useSettingsModal';
         modal.style.cssText = `
@@ -1871,9 +2217,7 @@
             width: 800px;
             max-height: 90vh;
             overflow-y: auto;
-            font-family: "Motiva Sans",
-            Sans-serif,
-            Arial;
+            font-family: "Motiva Sans", Sans-serif, Arial;
             font-size: 14px;
             scrollbar-color: #4b6f9c #1b2838;
             scrollbar-width: thin;
@@ -1882,78 +2226,57 @@
         modal.style.setProperty('--scrollbar-thumb-color', '#4b6f9c');
 
         GM_addStyle(`
-            #useSettingsModal::-webkit-scrollbar {
-                width: 8px;
-            }
-            #useSettingsModal::-webkit-scrollbar-track {
-                background: var(--scrollbar-track-color);
-                border-radius: 4px;
-            }
-            #useSettingsModal::-webkit-scrollbar-thumb {
-                background-color: var(--scrollbar-thumb-color);
-                border-radius: 4px;
-                border: 2px solid var(--scrollbar-track-color);
-            }
-            #useSettingsModal::-webkit-scrollbar-thumb:hover {
-                background-color: #67c1f5;
-            }
+            #useSettingsModal::-webkit-scrollbar { width: 8px; }
+            #useSettingsModal::-webkit-scrollbar-track { background: var(--scrollbar-track-color); border-radius: 4px; }
+            #useSettingsModal::-webkit-scrollbar-thumb { background-color: var(--scrollbar-thumb-color); border-radius: 4px; border: 2px solid var(--scrollbar-track-color); }
+            #useSettingsModal::-webkit-scrollbar-thumb:hover { background-color: #67c1f5; }
             #useCreditsFooter {
-                position: absolute;
-                bottom: 5px;
-                right: 0;
-                font-size: 12px;
-                color: #8091a2;
-                text-align: right;
-                line-height: 1.4;
-                z-index: 1;
-                pointer-events: none;
+                position: absolute; bottom: 5px; right: 0; font-size: 12px; color: #8091a2;
+                text-align: right; line-height: 1.4; z-index: 1; pointer-events: none;
             }
-            #useCreditsFooter a {
-                color: #8f98a0;
-                text-decoration: none;
-                pointer-events: auto;
-            }
-            #useCreditsFooter a:hover {
-                color: #67c1f5;
-                text-decoration: underline;
-            }
-            #useCreditsFooter .author-line {
-                margin-bottom: 3px;
-            }
-
+            #useCreditsFooter a { color: #8f98a0; text-decoration: none; pointer-events: auto; }
+            #useCreditsFooter a:hover { color: #67c1f5; text-decoration: underline; }
+            #useCreditsFooter .author-line { margin-bottom: 3px; }
             #useOfficialPageFooter {
-                position: absolute;
-                bottom: 5px;
-                left: 0;
-                display: flex;
-                flex-direction: column;
-                gap: 6px;
-                line-height: 1;
-                z-index: 1;
+                position: absolute; bottom: 5px; left: 0; display: flex; flex-direction: column;
+                gap: 6px; line-height: 1; z-index: 1;
             }
-            #useOfficialPageFooter a {
-                display: inline-block;
-                text-decoration: none;
-                transition: opacity 0.2s, transform 0.1s;
+            #useOfficialPageFooter a { display: inline-block; text-decoration: none; transition: opacity 0.2s, transform 0.1s; }
+            #useOfficialPageFooter a:hover { opacity: 0.85; }
+            #useOfficialPageFooter a:active { transform: scale(0.97); }
+            #useOfficialPageFooter img { display: block; border: none; height: 24px; }
+            .use-settings-util-bar {
+                display: flex; justify-content: center; gap: 10px; flex-wrap: wrap;
+                padding: 12px 0; margin-top: 10px; border-top: 1px solid #2a3f5a; border-bottom: 1px solid #2a3f5a;
             }
-            #useOfficialPageFooter a:hover {
-                opacity: 0.85;
+            .use-settings-util-btn {
+                padding: 7px 14px; background-color: #212b3b; color: #c6d4df; border: 1px solid #3d526e;
+                border-radius: 3px; cursor: pointer; font-size: 12px; font-weight: bold; transition: all 0.2s;
             }
-            #useOfficialPageFooter a:active {
-                transform: scale(0.97);
-            }
-            #useOfficialPageFooter img {
-                display: block;
-                border: none;
-                height: 24px;
-            }
+            .use-settings-util-btn:hover { background-color: #2a3f5a; border-color: #67c1f5; color: #fff; }
+            .use-settings-util-btn.danger { border-color: #7d3636; color: #ff8f8a; }
+            .use-settings-util-btn.danger:hover { background-color: #4a2020; border-color: #ff6961; color: #fff; }
         `);
 
         const mainTitleHeader = document.createElement('h2');
-        const scriptVersion = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '2.1.9.1';
+        const scriptVersion = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '2.1.9.7';
         mainTitleHeader.innerHTML = `Настройки Ultimate Steam Enhancer <span style="color: #8f98a0; font-size: 14px; font-weight: normal;">(v${scriptVersion})</span>`;
-        mainTitleHeader.style.cssText = 'margin-top: 0; margin-bottom: 25px; color: #67c1f5; text-align: center; font-weight: 500; font-size: 18px;';
+        mainTitleHeader.style.cssText = 'margin-top: 0; margin-bottom: 15px; color: #67c1f5; text-align: center; font-weight: 500; font-size: 18px;';
         modal.appendChild(mainTitleHeader);
+
+        const reloadBanner = document.createElement('div');
+        reloadBanner.id = 'useSettingsReloadBanner';
+        reloadBanner.style.cssText = `
+            display: none; align-items: center; justify-content: space-between; gap: 12px;
+            background: rgba(255, 179, 0, 0.14); border: 1px solid rgba(255, 179, 0, 0.45);
+            color: #ffd573; padding: 9px 14px; border-radius: 4px; margin-bottom: 20px; font-size: 13px;
+        `;
+        reloadBanner.innerHTML = `
+            <span>Настройки сохранены. Перезагрузите страницу для их применения.</span>
+            <button id="useReloadPageBtn" style="padding: 5px 12px; background: #FFB300; color: #171a21; border: none; border-radius: 3px; cursor: pointer; font-weight: bold; flex-shrink: 0;">Обновить страницу</button>
+        `;
+        reloadBanner.querySelector('#useReloadPageBtn').addEventListener('click', () => window.location.reload());
+        modal.appendChild(reloadBanner);
 
         const categories = {
             gamePage: { title: 'Для страницы игры', container: document.createElement('div') },
@@ -2000,10 +2323,54 @@
             }
         }
 
+        modal.addEventListener('change', (e) => {
+            if (e.target.matches('input[data-setting-key], select[data-setting-key]')) {
+                showReloadBanner();
+            }
+        });
+
+        const utilBar = document.createElement('div');
+        utilBar.className = 'use-settings-util-bar';
+
+        const exportBackupBtn = document.createElement('button');
+        exportBackupBtn.className = 'use-settings-util-btn';
+        exportBackupBtn.textContent = 'Экспорт бэкапа (.json)';
+        exportBackupBtn.addEventListener('click', exportAllUseData);
+
+        const importBackupBtn = document.createElement('button');
+        importBackupBtn.className = 'use-settings-util-btn';
+        importBackupBtn.textContent = 'Импорт бэкапа';
+        importBackupBtn.addEventListener('click', showUseBackupImportModal);
+
+        const resetSettingsBtn = document.createElement('button');
+        resetSettingsBtn.className = 'use-settings-util-btn danger';
+        resetSettingsBtn.textContent = 'Сбросить настройки';
+        resetSettingsBtn.addEventListener('click', () => {
+            showConfirmationModal(
+                'Сброс настроек',
+                'Сбросить настройки модулей U.S.E. к значениям по умолчанию? Ваши заметки, локальное желаемое и базы Наблюдателя останутся нетронутыми.',
+                () => {
+                    useCurrentSettings = { ...useDefaultSettings };
+                    Object.assign(scriptsConfig, useCurrentSettings);
+                    GM_setValue('useSettings', useCurrentSettings);
+                    GM_setValue('use_incognito_button_enabled', false);
+                    GM_setValue('use_incognito_mode_enabled', true);
+                    createSettingsModal();
+                    showReloadBanner();
+                },
+                () => {}
+            );
+        });
+
+        utilBar.appendChild(exportBackupBtn);
+        utilBar.appendChild(importBackupBtn);
+        utilBar.appendChild(resetSettingsBtn);
+        modal.appendChild(utilBar);
+
         const bottomActionsWrapper = document.createElement('div');
         bottomActionsWrapper.id = 'useBottomActionsWrapper';
         bottomActionsWrapper.style.position = 'relative';
-        bottomActionsWrapper.style.marginTop = '30px';
+        bottomActionsWrapper.style.marginTop = '25px';
 
         const creditsFooter = document.createElement('div');
         creditsFooter.id = 'useCreditsFooter';
@@ -2072,9 +2439,7 @@
         });
 
         bottomActionsWrapper.appendChild(closeButton);
-
         modal.appendChild(bottomActionsWrapper);
-
         document.body.appendChild(modal);
     }
 
@@ -2356,11 +2721,13 @@
                 banana.appendChild(pineapple);
 
                 banana.addEventListener('mouseenter', () => {
+                    banana.style.zIndex = '30';
                     grape.style.transform = 'scale(1.1) translateZ(0)';
                     pineapple.style.opacity = '1';
                 });
 
                 banana.addEventListener('mouseleave', () => {
+                    banana.style.zIndex = '1';
                     grape.style.transform = 'scale(1) translateZ(0)';
                     pineapple.style.opacity = '0';
                 });
@@ -2463,7 +2830,8 @@
                 const inputJson = encodeURIComponent(JSON.stringify({
                     appid: parseInt(appid),
                     languages: [language],
-                    purchase_type: 1
+                    purchase_type: 1,
+                    num_per_page: 1
                 }));
                 let url = `https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/?input_json=${inputJson}`;
 
@@ -2997,6 +3365,15 @@
                 return number.toLocaleString('ru-RU');
             }
 
+            function formatSharePct(part, total) {
+                if (!total || total <= 0 || !part || part <= 0) return '0%';
+                const pct = (part / total) * 100;
+                if (pct < 0.001) return '<0.001%';
+                if (pct < 0.1) return pct.toFixed(3).replace(/\.?0+$/, '') + '%';
+                if (pct < 10) return pct.toFixed(2).replace(/\.?0+$/, '') + '%';
+                return pct.toFixed(1).replace(/\.0$/, '') + '%';
+            }
+
             function getReviewClass(percent, totalReviews) {
                 if (totalReviews === 0) return 'no_reviews';
                 if (percent === null || typeof percent === 'undefined') return 'no_reviews';
@@ -3421,6 +3798,7 @@
 
             let globalReviewsChart = null;
             let allLanguageData = [];
+            let globalCollectionRunId = 0;
 
             const steamLanguages = {
                 'english': 'Английский', 'german': 'Немецкий', 'french': 'Французский', 'italian': 'Итальянский',
@@ -3483,6 +3861,9 @@
             }
 
             function closeGlobalReviewsModal() {
+                globalCollectionRunId++;
+                const collectBtn = document.getElementById('global-reviews-collect-btn');
+                if (collectBtn) collectBtn.disabled = false;
                 const modal = document.getElementById('globalReviewsModal');
                 if (modal) {
                     modal.style.display = 'none';
@@ -3577,6 +3958,7 @@
                     return;
                 }
 
+                const runId = ++globalCollectionRunId;
                 collectBtn.disabled = true;
                 tableBody.innerHTML = '<tr><td colspan="6" style="text-align:center; padding: 20px; color: #8f98a0;">Загрузка данных... <span class="spinner"></span></td></tr>';
                 noReviewsInfo.textContent = '';
@@ -3624,6 +4006,7 @@
                 updateProgress();
 
                 for (const langCode of languagesToFetch) {
+                    if (runId !== globalCollectionRunId) return;
                     if (!appid) {
                         console.error("[Global Reviews Monitor] AppID is missing, stopping fetch loop.");
                         if (progressText) progressText.textContent = 'Ошибка: AppID не найден.';
@@ -3636,6 +4019,7 @@
                         const summaryData = await new Promise((resolve) => {
                             fetchReviews(appid, langCode, resolve);
                         });
+                        if (runId !== globalCollectionRunId) return;
 
                         const existingIndex = allLanguageData.findIndex(d => d.langCode === langCode);
                         if (existingIndex > -1) {
@@ -3659,9 +4043,10 @@
                         errors++;
                     }
                     updateProgress();
-                    await new Promise(resolve => setTimeout(resolve, 200));
+                    await new Promise(resolve => setTimeout(resolve, 150));
                 }
 
+                if (runId !== globalCollectionRunId) return;
                 renderGlobalReviewResults();
                 if (collectBtn) collectBtn.disabled = false;
                 if (progressText) progressText.textContent += ' - Готово!';
@@ -3690,11 +4075,12 @@
                     tableBody.innerHTML = '<tr><td colspan="6" style="text-align:center; padding: 20px; color: #ff6961;">Не удалось загрузить данные об обзорах.</td></tr>';
                 }
 
-                validLanguageData.forEach((data, index) => {
+                let rank = 1;
+                validLanguageData.forEach((data) => {
                     const summary = data.summary;
                     const reviewCount = summary?.total_reviews || 0;
                     const positiveCount = summary?.total_positive || 0;
-                    const percentTotal = totalReviews > 0 ? ((reviewCount / totalReviews) * 100).toFixed(1) : '0.0';
+                    const percentTotal = formatSharePct(reviewCount, totalReviews);
                     const percentPositive = reviewCount > 0 ? Math.round((positiveCount / reviewCount) * 100) : 0;
                     const reviewClass = getReviewClass(percentPositive, reviewCount);
 
@@ -3706,11 +4092,11 @@
                     const row = document.createElement('tr');
                     row.dataset.langCode = data.langCode;
                     row.innerHTML = `
-                            <td class="col-rank">${index + 1}</td>
+                            <td class="col-rank">${rank++}</td>
                             <td class="col-check"><input type="checkbox" class="chart-toggle-checkbox" data-lang-code="${data.langCode}" ${data.visible ? 'checked' : ''}></td>
                             <td class="col-lang">${data.langName}</td>
                             <td class="col-count">${formatNumber(reviewCount)}</td>
-                            <td class="col-percent-total">${percentTotal}%</td>
+                            <td class="col-percent-total">${percentTotal}</td>
                             <td class="col-percent-pos"><span class="game_review_summary ${reviewClass}">${reviewCount > 0 ? percentPositive + '%' : '-'}</span></td>
                         `;
                     tableBody.appendChild(row);
@@ -3829,11 +4215,11 @@
                                         label: function(context) {
                                             let label = context.label || '';
                                             const value = context.parsed || 0;
-                                            const percentage = totalVisibleReviews > 0 ? ((value / totalVisibleReviews) * 100).toFixed(1) : 0;
+                                            const pctStr = formatSharePct(value, totalVisibleReviews);
                                             let tooltipText = [];
 
                                             if (label) {
-                                                tooltipText.push(`${label}: ${formatNumber(value)} (${percentage}%)`);
+                                                tooltipText.push(`${label}: ${formatNumber(value)} (${pctStr})`);
                                             }
 
                                             if (context.label === 'Другие' && otherLanguagesTooltipDetails.length > 0) {
@@ -3966,462 +4352,568 @@
     // Скрипт для страницы игры (HLTB; получение сведений о времени прохождения) | https://store.steampowered.com/app/*
     if (window.location.pathname.includes('/app/') && scriptsConfig.hltbData) {
         (async function() {
-            let hltbBlock = document.createElement('div');
-            Object.assign(hltbBlock.style, {
-                position: 'absolute', top: '0', left: 'calc(100% + 10px)', width: '30px', height: '30px',
-                background: 'rgba(27, 40, 56, 0.95)', padding: '15px', borderRadius: '4px',
-                border: '1px solid #3c3c3c', boxShadow: '0 0 10px rgba(0, 0, 0, 0.5)', zIndex: '2',
-                fontFamily: 'Arial, sans-serif', overflow: 'hidden', opacity: '0',
-                transition: 'opacity 0.3s ease, width 0.3s ease, height 0.3s ease'
-            });
+            const HLTB_ENDPOINT_KEY = 'use_hltb_api_endpoint_v6';
+            let currentEndpoint = GM_getValue(HLTB_ENDPOINT_KEY, '/api/find');
 
-            let triangle = document.createElement('div');
-            triangle.className = 'triangle-down';
-            Object.assign(triangle.style, {
-                position: 'absolute', bottom: '5px', left: '50%', transform: 'translateX(-50%)',
-                width: '0', height: '0', borderLeft: '5px solid transparent',
-                borderRight: '5px solid transparent', borderTop: '5px solid #67c1f5', cursor: 'pointer'
-            });
-
-            let title = document.createElement('div');
-            Object.assign(title.style, {
-                fontSize: '12px', fontWeight: 'bold', color: '#67c1f5', marginBottom: '10px', cursor: 'pointer'
-            });
-            title.textContent = 'HLTB';
-
-            let content = document.createElement('div');
-            Object.assign(content.style, {
-                fontSize: '14px', color: '#c6d4df', display: 'none', whiteSpace: 'auto', padding: '0 0'
-            });
-
-            hltbBlock.append(triangle, title, content);
-            document.querySelector('#gameHeaderImageCtn').appendChild(hltbBlock);
-
-            let hltb_gameHeaderImageCtnNode = null;
-            let hltb_gameHeaderImageCtnObserverInstance = null;
-            let hltb_russianIndicatorsNode = null;
-            let hltb_russianIndicatorsObserverInstance = null;
-
-            const HLTB_ENDPOINT_KEY = 'use_hltb_api_endpoint_v3';
-            let currentEndpoint = GM_getValue(HLTB_ENDPOINT_KEY, "/api/site");
-
-            const fadeInElement = (element) => {
-                element.style.opacity = '0';
-                requestAnimationFrame(() => { element.style.opacity = '1'; });
+            const getAppId = () => {
+                const m = unsafeWindow.location.pathname.match(/\/app\/(\d+)/);
+                return m ? m[1] : null;
             };
+            const getGameName = () => document.querySelector('#appHubAppName, .apphub_AppName')?.textContent?.trim() || '';
 
-            const updateHltbPosition = () => {
-                let topPosition = '0px';
-                if (scriptsConfig.gamePage) {
-                    const russianIndicators = document.querySelector('#gameHeaderImageCtn > div[style*="position: absolute; top: -10px; left: calc(100% + 10px);"]');
-                    if (russianIndicators) {
-                        topPosition = `${russianIndicators.offsetTop + russianIndicators.offsetHeight + 16}px`;
+            const makeTerms = (name) =>
+                String(name || '')
+                    .normalize('NFD')
+                    .replace(/[\u0300-\u036f]/g, '')
+                    .replace(/['’]/g, "'")
+                    .replace(/[^a-zA-Zа-яёА-ЯЁ _0-9`~!@#$%^&*()_\-=+|\\\]}[{;:',<.>\/?]/g, '')
+                    .toLowerCase()
+                    .split(/\s+/)
+                    .filter(Boolean);
+
+            const cleanTitle = (s) =>
+                String(s || '')
+                    .normalize('NFD')
+                    .replace(/[\u0300-\u036f]/g, '')
+                    .replace(/[^a-zа-яё0-9 _'\-!]/gi, '')
+                    .toLowerCase()
+                    .trim();
+
+            const levenshteinDistance = (str1, str2) => {
+                const m = str1.length;
+                const n = str2.length;
+                const dp = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
+                for (let i = 0; i <= m; i++) dp[i][0] = i;
+                for (let j = 0; j <= n; j++) dp[0][j] = j;
+                for (let i = 1; i <= m; i++) {
+                    for (let j = 1; j <= n; j++) {
+                        dp[i][j] = Math.min(
+                            dp[i - 1][j - 1] + (str1[i - 1] === str2[j - 1] ? 0 : 1),
+                            dp[i - 1][j] + 1,
+                            dp[i][j - 1] + 1
+                        );
                     }
                 }
-                hltbBlock.style.top = topPosition;
-                hltbBlock.style.left = 'calc(100% + 10px)';
-                if (hltbBlock.style.opacity === '0') {
-                    fadeInElement(hltbBlock);
-                }
+                return dp[m][n];
             };
 
-            const hltb_manageRussianIndicatorsObserver = () => {
-                const currentRussianIndicators = document.querySelector('#gameHeaderImageCtn > div[style*="position: absolute; top: -10px; left: calc(100% + 10px);"]');
-                if (currentRussianIndicators) {
-                    if (currentRussianIndicators !== hltb_russianIndicatorsNode || !hltb_russianIndicatorsObserverInstance) {
-                        if (hltb_russianIndicatorsObserverInstance) hltb_russianIndicatorsObserverInstance.disconnect();
-                        hltb_russianIndicatorsNode = currentRussianIndicators;
-                        if (scriptsConfig.gamePage) {
-                            hltb_russianIndicatorsObserverInstance = new MutationObserver(() => { updateHltbPosition(); });
-                            hltb_russianIndicatorsObserverInstance.observe(hltb_russianIndicatorsNode, { attributes: true, childList: true, subtree: true });
+            const calculateSimilarity = (str1, str2) => {
+                const len = Math.max(str1.length, str2.length);
+                if (len === 0) return 100;
+                return Math.round(((len - levenshteinDistance(str1, str2)) / len) * 100);
+            };
+
+            const findPossibleMatches = (gameName, data) => {
+                const cleanGame = cleanTitle(gameName);
+                return (data || [])
+                    .map(item => {
+                        const cleanItem = cleanTitle(item.game_name || '');
+                        const similarity = calculateSimilarity(cleanGame, cleanItem);
+                        const startsWith = cleanItem.startsWith(cleanGame);
+                        return { ...item, percentage: similarity, startsWith };
+                    })
+                    .filter(item => item.percentage > 50 || item.startsWith)
+                    .sort((a, b) => {
+                        if (a.startsWith && !b.startsWith) return -1;
+                        if (!a.startsWith && b.startsWith) return 1;
+                        return b.percentage - a.percentage;
+                    })
+                    .slice(0, 5);
+            };
+
+            const formatTime = (seconds) => {
+                if (!seconds || seconds <= 0) return '—';
+                const hours = Math.floor(seconds / 3600);
+                const minutes = Math.round((seconds % 3600) / 60);
+                if (hours === 0) return `${minutes} м.`;
+                if (minutes >= 30) return `${hours + 1} ч.`;
+                return `${hours} ч.`;
+            };
+
+            const getTextWidth = (text, font) => {
+                const canvas = document.createElement('canvas');
+                const context = canvas.getContext('2d');
+                context.font = font;
+                return context.measureText(text).width;
+            };
+
+            const getHltbToken = (endpoint) => new Promise((resolve) => {
+                const initUrl = `https://howlongtobeat.com${endpoint}/init?t=${Date.now()}`;
+                GM_xmlhttpRequest({
+                    method: 'GET',
+                    url: initUrl,
+                    timeout: 10000,
+                    headers: {
+                        'Accept': 'application/json, text/plain, */*',
+                        'User-Agent': navigator.userAgent,
+                        'Referer': 'https://howlongtobeat.com/'
+                    },
+                    onload: (response) => {
+                        if (response.status === 200 && response.responseText) {
+                            try {
+                                const parsed = JSON.parse(response.responseText);
+                                if (parsed?.token) {
+                                    resolve({ token: parsed.token, hpKey: parsed.hpKey, hpVal: parsed.hpVal });
+                                    return;
+                                }
+                            } catch (e) {}
                         }
-                    }
-                } else {
-                    if (hltb_russianIndicatorsObserverInstance) {
-                        hltb_russianIndicatorsObserverInstance.disconnect();
-                        hltb_russianIndicatorsObserverInstance = null;
-                    }
-                    hltb_russianIndicatorsNode = null;
-                }
-            };
-
-            const hltb_setupPageChangeObservers = () => {
-                hltb_gameHeaderImageCtnNode = document.querySelector('#gameHeaderImageCtn');
-                if (!hltb_gameHeaderImageCtnNode) return;
-                if (hltb_gameHeaderImageCtnObserverInstance) hltb_gameHeaderImageCtnObserverInstance.disconnect();
-                hltb_gameHeaderImageCtnObserverInstance = new MutationObserver((mutations) => {
-                    let needsPosUpdateDueToContainerChange = false;
-                    let russianIndicatorsPotentiallyChanged = false;
-                    for (const mutation of mutations) {
-                        if (mutation.type === 'childList') {
-                            russianIndicatorsPotentiallyChanged = true;
-                            needsPosUpdateDueToContainerChange = true;
-                            break;
-                        }
-                    }
-                    if (russianIndicatorsPotentiallyChanged) hltb_manageRussianIndicatorsObserver();
-                    if (needsPosUpdateDueToContainerChange) updateHltbPosition();
+                        resolve(null);
+                    },
+                    onerror: () => resolve(null),
+                    ontimeout: () => resolve(null)
                 });
-                hltb_gameHeaderImageCtnObserverInstance.observe(hltb_gameHeaderImageCtnNode, { childList: true, subtree: true });
-                hltb_manageRussianIndicatorsObserver();
-            };
+            });
 
-            updateHltbPosition();
-            hltb_setupPageChangeObservers();
-
-            const getHltbToken = async (endpoint) => {
-                return new Promise((resolve, reject) => {
-                    const initUrl = `https://howlongtobeat.com${endpoint}/init?t=${Date.now()}`;
-                    GM_xmlhttpRequest({
-                        method: "GET",
-                        url: initUrl,
-                        headers: {
-                            "Accept": "*/*",
-                            "User-Agent": navigator.userAgent,
-                            "Referer": "https://howlongtobeat.com/"
-                        },
-                        onload: (response) => {
-                            if (response.status === 200) {
-                                try { resolve(JSON.parse(response.responseText)); } catch(e) { reject(e); }
-                            } else {
-                                reject(response.status);
-                            }
-                        },
-                        onerror: () => reject(0)
-                    });
-                });
-            };
-
-            const discoverHltbEndpoint = async () => {
+            const discoverHltbEndpoints = async () => {
+                const fallbacks = ['/api/find', '/api/locate', '/api/seek', '/api/site', '/api/s'];
                 try {
                     const htmlResponse = await new Promise((resolve, reject) => {
-                        GM_xmlhttpRequest({ method: "GET", url: "https://howlongtobeat.com/", onload: resolve, onerror: reject });
-                    });
-                    const html = htmlResponse.responseText;
-
-                    let scriptsToFetch = [];
-                    const manifestMatch = html.match(/["'](\/_next\/static\/[^"']+\/_buildManifest\.js)["']/);
-
-                    if (manifestMatch) {
-                        scriptsToFetch.push(manifestMatch[1]);
-                    } else {
-                        const chunkMatches = [...html.matchAll(/["'](\/_next\/static\/chunks\/[^"']+\.js)["']/g)];
-                        scriptsToFetch = chunkMatches.map(m => m[1]);
-                    }
-
-                    let apiPaths = new Set();
-                    const fetchPromises = scriptsToFetch.map(src =>
-                        new Promise(resolve => GM_xmlhttpRequest({
-                            method: "GET",
-                            url: "https://howlongtobeat.com" + (src.startsWith('/') ? src : '/' + src),
+                        GM_xmlhttpRequest({
+                            method: 'GET',
+                            url: 'https://howlongtobeat.com/',
+                            timeout: 12000,
+                            headers: { 'Referer': 'https://howlongtobeat.com/' },
                             onload: resolve,
-                            onerror: () => resolve({ responseText: '' })
-                        }))
-                    );
+                            onerror: reject,
+                            ontimeout: reject
+                        });
+                    });
+                    const html = htmlResponse.responseText || '';
+                    const chunkMatches = [...html.matchAll(/["'](\/_next\/static\/[^"']+\.js)["']/g)];
+                    const scriptsToFetch = [...new Set(chunkMatches.map(m => m[1]))];
+                    const apiPaths = new Set();
 
-                    const responses = await Promise.all(fetchPromises);
-                    for (let resp of responses) {
-                        const js = resp.responseText;
+                    const responses = await Promise.all(scriptsToFetch.map(src =>
+                        new Promise(resolve => GM_xmlhttpRequest({
+                            method: 'GET',
+                            url: 'https://howlongtobeat.com' + (src.startsWith('/') ? src : '/' + src),
+                            timeout: 10000,
+                            headers: { 'Referer': 'https://howlongtobeat.com/' },
+                            onload: resolve,
+                            onerror: () => resolve({ responseText: '' }),
+                            ontimeout: () => resolve({ responseText: '' })
+                        }))
+                    ));
+
+                    for (const resp of responses) {
+                        const js = resp?.responseText || '';
                         if (!js) continue;
-                        const pathMatches = [...js.matchAll(/["'`](\/api\/[a-zA-Z0-9_\/%\-]+)["'`]/g)];
-                        for (let m of pathMatches) {
+                        for (const m of js.matchAll(/["'`](\/api\/[a-zA-Z0-9_\/%\-]+)["'`]/g)) {
                             apiPaths.add(m[1]);
                         }
                     }
 
-                    let candidates = [];
-                    for (let path of apiPaths) {
-                        if (!path.endsWith("/init") && apiPaths.has(path + "/init")) {
-                            candidates.push(path);
+                    const withInit = [];
+                    for (const path of apiPaths) {
+                        if (!path.endsWith('/init') && apiPaths.has(`${path}/init`)) {
+                            withInit.push(path);
                         }
                     }
-
-                    candidates.sort();
-
-                    if (candidates.length > 0) {
-                        return candidates[0];
-                    }
-                    throw new Error("No endpoints found");
+                    withInit.sort();
+                    return [...new Set([...withInit, ...fallbacks])];
                 } catch (e) {
-                    throw e;
+                    return fallbacks;
                 }
             };
 
-            const handleClick = async function() {
-                if (content.style.display === 'none') {
-                    hltbBlock.style.transition = 'width 0.3s ease, height 0.3s ease';
-                    updateHltbPosition();
-                    await new Promise(resolve => setTimeout(resolve, 50));
-                    hltbBlock.style.width = '200px';
-                    hltbBlock.style.height = '40px';
-                    await new Promise(resolve => setTimeout(resolve, 300));
-                    content.textContent = 'Получение токена...';
-                    content.style.display = 'block';
-                    triangle.classList.remove('triangle-down');
-                    triangle.classList.add('triangle-up');
-                    triangle.style.borderTop = 'none';
-                    triangle.style.borderBottom = '5px solid #67c1f5';
+            const postHltbSearch = (endpoint, terms, auth) => new Promise((resolve) => {
+                const payload = {
+                    searchType: 'games',
+                    searchTerms: terms,
+                    searchPage: 1,
+                    size: 20,
+                    searchOptions: {
+                        games: {
+                            userId: 0, platform: '', sortCategory: 'popular', rangeCategory: 'main',
+                            rangeTime: { min: 0, max: 0 },
+                            gameplay: { perspective: '', flow: '', genre: '', difficulty: '' },
+                            rangeYear: { min: '', max: '' }, modifier: ''
+                        },
+                        users: { sortCategory: 'postcount' },
+                        lists: { sortCategory: 'follows' },
+                        filter: '', sort: 0, randomizer: 0
+                    },
+                    useCache: true
+                };
+                if (auth.hpKey && auth.hpVal) {
+                    payload[auth.hpKey] = auth.hpVal;
+                }
 
-                    let gameName = getGameName();
-                    let searchName = gameName.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/['’]/g, "'").replace(/[^a-zA-Zа-яёА-ЯЁ _0-9`~!@#$%^&*()_\-=+|\\\]}[{;:',<.>\/?]/g, '').toLowerCase().split(/\s+/);
+                const headers = {
+                    'Accept': 'application/json, text/plain, */*',
+                    'Content-Type': 'application/json',
+                    'Origin': 'https://howlongtobeat.com',
+                    'Referer': 'https://howlongtobeat.com/',
+                    'User-Agent': navigator.userAgent,
+                    'x-auth-token': auth.token
+                };
+                if (auth.hpKey) headers['x-hp-key'] = auth.hpKey;
+                if (auth.hpVal) headers['x-hp-val'] = auth.hpVal;
 
-                    let hltbAuth = {};
-                    try {
-                        try {
-                            const data = await getHltbToken(currentEndpoint);
-                            hltbAuth = { token: data.token, hpKey: data.hpKey, hpVal: data.hpVal };
-                        } catch (status) {
-                            content.textContent = 'Обновление API HLTB...';
-                            currentEndpoint = await discoverHltbEndpoint();
-                            GM_setValue(HLTB_ENDPOINT_KEY, currentEndpoint);
-                            const data = await getHltbToken(currentEndpoint);
-                            hltbAuth = { token: data.token, hpKey: data.hpKey, hpVal: data.hpVal };
+                GM_xmlhttpRequest({
+                    method: 'POST',
+                    url: `https://howlongtobeat.com${endpoint}`,
+                    data: JSON.stringify(payload),
+                    headers,
+                    timeout: 12000,
+                    onload: (res) => resolve(res),
+                    onerror: () => resolve(null),
+                    ontimeout: () => resolve(null)
+                });
+            });
+
+            const mountHltb = (headerCtn) => {
+                if (headerCtn.querySelector('.use-hltb-block')) return;
+
+                const hltbBlock = document.createElement('div');
+                hltbBlock.className = 'use-hltb-block';
+                Object.assign(hltbBlock.style, {
+                    position: 'absolute', top: '0', left: 'calc(100% + 10px)', width: '30px', height: '30px',
+                    background: 'rgba(27, 40, 56, 0.95)', padding: '15px', borderRadius: '4px',
+                    border: '1px solid #3c3c3c', boxShadow: '0 0 10px rgba(0, 0, 0, 0.5)', zIndex: '2',
+                    fontFamily: 'Arial, sans-serif', overflow: 'hidden', opacity: '0',
+                    transition: 'opacity 0.3s ease, width 0.3s ease, height 0.3s ease'
+                });
+
+                const triangle = document.createElement('div');
+                triangle.className = 'triangle-down';
+                Object.assign(triangle.style, {
+                    position: 'absolute', bottom: '5px', left: '50%', transform: 'translateX(-50%)',
+                    width: '0', height: '0', borderLeft: '5px solid transparent',
+                    borderRight: '5px solid transparent', borderTop: '5px solid #67c1f5', cursor: 'pointer'
+                });
+
+                const title = document.createElement('div');
+                Object.assign(title.style, {
+                    fontSize: '12px', fontWeight: 'bold', color: '#67c1f5', marginBottom: '10px', cursor: 'pointer'
+                });
+                title.textContent = 'HLTB';
+
+                const content = document.createElement('div');
+                Object.assign(content.style, {
+                    fontSize: '14px', color: '#c6d4df', display: 'none', whiteSpace: 'normal', padding: '0'
+                });
+
+                hltbBlock.append(triangle, title, content);
+                headerCtn.appendChild(hltbBlock);
+
+                let hltb_gameHeaderImageCtnObserverInstance = null;
+                let hltb_russianIndicatorsNode = null;
+                let hltb_russianIndicatorsObserverInstance = null;
+
+                const findRussianIndicators = () =>
+                    document.querySelector('#gameHeaderImageCtn .use-rus-indicator-container') ||
+                    document.querySelector('#gameHeaderImageCtn > div[style*="position: absolute; top: -10px; left: calc(100% + 10px);"]');
+
+                const fadeInElement = (element) => {
+                    element.style.opacity = '0';
+                    requestAnimationFrame(() => { element.style.opacity = '1'; });
+                };
+
+                const updateHltbPosition = () => {
+                    let topPosition = '0px';
+                    if (scriptsConfig.gamePage) {
+                        const russianIndicators = findRussianIndicators();
+                        if (russianIndicators) {
+                            topPosition = `${russianIndicators.offsetTop + russianIndicators.offsetHeight + 16}px`;
                         }
-                    } catch (e) {
-                        content.textContent = 'Ошибка токена HLTB';
+                    }
+                    hltbBlock.style.top = topPosition;
+                    hltbBlock.style.left = 'calc(100% + 10px)';
+                    if (hltbBlock.style.opacity === '0') fadeInElement(hltbBlock);
+                };
+
+                const hltb_manageRussianIndicatorsObserver = () => {
+                    const currentRussianIndicators = findRussianIndicators();
+                    if (currentRussianIndicators) {
+                        if (currentRussianIndicators !== hltb_russianIndicatorsNode || !hltb_russianIndicatorsObserverInstance) {
+                            if (hltb_russianIndicatorsObserverInstance) hltb_russianIndicatorsObserverInstance.disconnect();
+                            hltb_russianIndicatorsNode = currentRussianIndicators;
+                            if (scriptsConfig.gamePage) {
+                                hltb_russianIndicatorsObserverInstance = new MutationObserver(() => updateHltbPosition());
+                                hltb_russianIndicatorsObserverInstance.observe(hltb_russianIndicatorsNode, { attributes: true, childList: true, subtree: true });
+                            }
+                        }
+                    } else {
+                        if (hltb_russianIndicatorsObserverInstance) {
+                            hltb_russianIndicatorsObserverInstance.disconnect();
+                            hltb_russianIndicatorsObserverInstance = null;
+                        }
+                        hltb_russianIndicatorsNode = null;
+                    }
+                };
+
+                const hltb_setupPageChangeObservers = () => {
+                    const node = document.querySelector('#gameHeaderImageCtn');
+                    if (!node) return;
+                    if (hltb_gameHeaderImageCtnObserverInstance) hltb_gameHeaderImageCtnObserverInstance.disconnect();
+                    hltb_gameHeaderImageCtnObserverInstance = new MutationObserver((mutations) => {
+                        if (mutations.some(m => m.type === 'childList')) {
+                            hltb_manageRussianIndicatorsObserver();
+                            updateHltbPosition();
+                        }
+                    });
+                    hltb_gameHeaderImageCtnObserverInstance.observe(node, { childList: true, subtree: true });
+                    hltb_manageRussianIndicatorsObserver();
+                };
+
+                updateHltbPosition();
+                hltb_setupPageChangeObservers();
+
+                const renderPossibleMatches = (matches) => {
+                    content.innerHTML = '';
+                    const hdr = document.createElement('div');
+                    hdr.textContent = 'Возможные совпадения:';
+                    hdr.style.color = '#67c1f5';
+                    hdr.style.marginBottom = '10px';
+                    content.appendChild(hdr);
+
+                    const list = document.createElement('ul');
+                    list.style.paddingLeft = '15px';
+                    list.style.marginTop = '5px';
+                    list.style.marginBottom = '0';
+
+                    matches.forEach(match => {
+                        const li = document.createElement('li');
+                        li.style.marginBottom = '8px';
+                        const link = document.createElement('a');
+                        link.href = '#';
+                        link.textContent = `${match.game_name} (${match.percentage}%)`;
+                        link.style.color = '#c6d4df';
+                        link.style.wordBreak = 'break-word';
+                        link.style.textDecoration = 'none';
+                        link.onclick = (e) => {
+                            e.preventDefault();
+                            renderContent(match, matches);
+                            hltbBlock.style.height = `${content.scrollHeight + 30}px`;
+                        };
+                        li.appendChild(link);
+                        list.appendChild(li);
+                    });
+
+                    const noMatch = document.createElement('li');
+                    noMatch.style.marginBottom = '8px';
+                    const noMatchLink = document.createElement('a');
+                    noMatchLink.href = '#';
+                    noMatchLink.textContent = 'Ничего не подходит';
+                    noMatchLink.style.color = '#8f98a0';
+                    noMatchLink.style.wordBreak = 'break-word';
+                    noMatchLink.style.textDecoration = 'none';
+                    noMatchLink.onclick = (e) => {
+                        e.preventDefault();
+                        renderContent(null);
                         hltbBlock.style.height = `${content.scrollHeight + 30}px`;
+                    };
+                    noMatch.appendChild(noMatchLink);
+                    list.appendChild(noMatch);
+                    content.appendChild(list);
+
+                    let maxWidth = 0;
+                    content.querySelectorAll('a').forEach(link => {
+                        const width = getTextWidth(link.textContent, window.getComputedStyle(link).font);
+                        if (width > maxWidth) maxWidth = width;
+                    });
+                    hltbBlock.style.width = `${Math.min(420, Math.max(maxWidth + 40, 250))}px`;
+                };
+
+                const renderContent = (entry, allMatches = null) => {
+                    content.innerHTML = '';
+                    if (!entry) {
+                        content.textContent = 'Игра не найдена в базе HLTB';
+                        hltbBlock.style.width = '220px';
                         return;
                     }
+                    const topBar = document.createElement('div');
+                    topBar.style.cssText = 'display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:4px;';
 
-                    content.textContent = 'Ищем игру...';
+                    const titleLink = document.createElement('a');
+                    titleLink.href = `https://howlongtobeat.com/game/${entry.game_id}`;
+                    titleLink.target = '_blank';
+                    titleLink.rel = 'noopener noreferrer';
+                    titleLink.textContent = entry.game_name || 'Без названия';
+                    titleLink.style.color = '#67c1f5';
+                    titleLink.style.wordBreak = 'break-word';
+                    topBar.appendChild(titleLink);
 
-                    const searchPayload = {
-                        "searchType": "games",
-                        "searchTerms": searchName,
-                        "searchPage": 1,
-                        "size": 20,
-                        "searchOptions": {
-                            "games": {
-                                "userId": 0, "platform": "", "sortCategory": "popular", "rangeCategory": "main",
-                                "rangeTime": { "min": 0, "max": 0 }, "gameplay": { "perspective": "", "flow": "", "genre": "", "difficulty": "" },
-                                "rangeYear": { "min": "", "max": "" }, "modifier": ""
-                            },
-                            "users": { "sortCategory": "postcount" },
-                            "lists": { "sortCategory": "follows" },
-                            "filter": "", "sort": 0, "randomizer": 0
-                        },
-                        "useCache": true
-                    };
-
-                    if (hltbAuth.hpKey && hltbAuth.hpVal) {
-                        searchPayload[hltbAuth.hpKey] = hltbAuth.hpVal;
+                    if (Array.isArray(allMatches) && allMatches.length > 1) {
+                        const backLink = document.createElement('a');
+                        backLink.href = '#';
+                        backLink.textContent = 'Другие';
+                        backLink.title = 'Выбрать другое совпадение';
+                        backLink.style.cssText = 'color:#8f98a0;font-size:11px;flex-shrink:0;text-decoration:none;border:1px solid #3c4f65;padding:1px 5px;border-radius:3px;';
+                        backLink.onclick = (e) => {
+                            e.preventDefault();
+                            renderPossibleMatches(allMatches);
+                            hltbBlock.style.height = `${content.scrollHeight + 30}px`;
+                        };
+                        topBar.appendChild(backLink);
                     }
+                    content.appendChild(topBar);
 
-                    const searchHeaders = {
-                        "Content-Type": "application/json",
-                        "Origin": "https://howlongtobeat.com",
-                        "Referer": "https://howlongtobeat.com/",
-                        "User-Agent": navigator.userAgent,
-                        "x-auth-token": hltbAuth.token
-                    };
-                    if (hltbAuth.hpKey) searchHeaders["x-hp-key"] = hltbAuth.hpKey;
-                    if (hltbAuth.hpVal) searchHeaders["x-hp-val"] = hltbAuth.hpVal;
+                    const list = document.createElement('ul');
+                    list.style.paddingLeft = '15px';
+                    list.style.marginTop = '5px';
+                    list.style.marginBottom = '0';
+                    const times = [
+                        { label: 'Только сюжет', time: entry.comp_main, count: entry.comp_main_count },
+                        { label: 'Сюжет + доп.', time: entry.comp_plus, count: entry.comp_plus_count },
+                        { label: 'Комплеционист', time: entry.comp_100, count: entry.comp_100_count },
+                        { label: 'Все стили', time: entry.comp_all, count: entry.comp_all_count }
+                    ];
+                    times.forEach(t => {
+                        const li = document.createElement('li');
+                        li.style.marginBottom = '8px';
+                        const timeText = t.time ? formatTime(t.time) : '—';
+                        li.innerHTML = `${t.label}: <span style="color: #fff;">${timeText}</span> (${t.count || 0} чел.)`;
+                        list.appendChild(li);
+                    });
+                    content.appendChild(list);
 
-                    const performSearch = (payload) => {
-                        return new Promise((resolve, reject) => {
-                            GM_xmlhttpRequest({
-                                method: "POST",
-                                url: `https://howlongtobeat.com${currentEndpoint}`,
-                                data: JSON.stringify(payload),
-                                headers: searchHeaders,
-                                onload: resolve,
-                                onerror: reject,
-                                timeout: 10000,
-                                ontimeout: () => reject(new Error("Timeout"))
-                            });
-                        });
-                    };
+                    let maxWidth = 0;
+                    content.querySelectorAll('li').forEach(child => {
+                        const width = getTextWidth(child.textContent, window.getComputedStyle(child).font);
+                        if (width > maxWidth) maxWidth = width;
+                    });
+                    hltbBlock.style.width = `${Math.min(420, Math.max(maxWidth + 40, 220))}px`;
+                    hltbBlock.style.whiteSpace = 'nowrap';
+                };
 
-                    try {
-                        let response = await performSearch(searchPayload);
+                const handleClick = async function() {
+                    if (content.style.display === 'none') {
+                        hltbBlock.style.transition = 'width 0.3s ease, height 0.3s ease';
+                        updateHltbPosition();
+                        await new Promise(resolve => setTimeout(resolve, 50));
+                        hltbBlock.style.width = '220px';
+                        hltbBlock.style.height = '40px';
+                        await new Promise(resolve => setTimeout(resolve, 300));
+                        content.textContent = 'Получение токена...';
+                        content.style.display = 'block';
+                        triangle.classList.remove('triangle-down');
+                        triangle.classList.add('triangle-up');
+                        triangle.style.borderTop = 'none';
+                        triangle.style.borderBottom = '5px solid #67c1f5';
 
-                        if (response.status === 403) {
-                            currentEndpoint = await discoverHltbEndpoint();
-                            GM_setValue(HLTB_ENDPOINT_KEY, currentEndpoint);
-                            const data = await getHltbToken(currentEndpoint);
-                            hltbAuth = { token: data.token, hpKey: data.hpKey, hpVal: data.hpVal };
-                            searchHeaders["x-auth-token"] = hltbAuth.token;
-                            if (hltbAuth.hpKey) searchHeaders["x-hp-key"] = hltbAuth.hpKey;
-                            if (hltbAuth.hpVal) searchHeaders["x-hp-val"] = hltbAuth.hpVal;
-
-                            searchPayload[hltbAuth.hpKey] = hltbAuth.hpVal;
-                            response = await performSearch(searchPayload);
-                        }
-
-                        let baboonData = { count: 0, data: [] };
-                        if (response.responseText.includes("<!DOCTYPE html>")) {
-                            content.textContent = 'Ошибка: Cloudflare блок.';
-                            hltbBlock.style.height = `${content.scrollHeight + 30}px`;
-                            return;
-                        }
-                        try {
-                            baboonData = JSON.parse(response.responseText);
-                        } catch (e) {
-                            content.textContent = 'Ошибка парсинга данных.';
+                        const gameName = getGameName();
+                        if (!gameName) {
+                            content.textContent = 'Не удалось определить название игры.';
                             hltbBlock.style.height = `${content.scrollHeight + 30}px`;
                             return;
                         }
 
-                        if (baboonData.count === 0 && /[а-яё]/i.test(gameName)) {
-                            const appId = unsafeWindow.location.pathname.split('/')[2];
-                            const steamApiUrl = `https://api.steampowered.com/IStoreBrowseService/GetItems/v1?input_json={"ids": [{"appid": ${appId}}], "context": {"language": "english", "country_code": "US", "steam_realm": 1}, "data_request": {"include_assets": true}}`;
-                            try {
-                                const steamResponse = await new Promise((resolve, reject) => {
-                                    GM_xmlhttpRequest({ method: "GET", url: steamApiUrl, onload: resolve, onerror: reject });
-                                });
-                                if (steamResponse.status === 200) {
-                                    const steamData = JSON.parse(steamResponse.responseText);
-                                    const englishName = steamData.response.store_items[0]?.name;
-                                    if (englishName) {
-                                        searchPayload.searchTerms = englishName.toLowerCase().split(/\s+/);
-                                        const secondResponse = await performSearch(searchPayload);
-                                        if (secondResponse.status === 200) {
-                                            baboonData = JSON.parse(secondResponse.responseText);
-                                        }
+                        const tryEp = async (ep) => {
+                            const auth = await getHltbToken(ep);
+                            if (!auth) return null;
+                            const resp = await postHltbSearch(ep, makeTerms(gameName), auth);
+                            if (resp && resp.status >= 200 && resp.status < 400 && resp.responseText && !resp.responseText.trim().startsWith('<')) {
+                                try {
+                                    const parsed = JSON.parse(resp.responseText);
+                                    if (parsed && typeof parsed === 'object' && ('data' in parsed || 'count' in parsed)) {
+                                        return { ep, auth, data: parsed };
                                     }
-                                }
-                            } catch (error) {}
-                        }
+                                } catch (e) {}
+                            }
+                            return null;
+                        };
 
-                        if (baboonData.count > 0) {
-                            const matches = findPossibleMatches(gameName, baboonData.data);
-                            if (matches.length > 0) {
-                                renderPossibleMatches(matches);
-                                hltbBlock.style.height = `${content.scrollHeight + 30}px`;
-                                return;
+                        content.textContent = 'Ищем игру...';
+                        let working = await tryEp(currentEndpoint);
+                        if (!working) {
+                            content.textContent = 'Обновление API HLTB...';
+                            const candidates = await discoverHltbEndpoints();
+                            for (const ep of candidates) {
+                                if (ep === currentEndpoint) continue;
+                                working = await tryEp(ep);
+                                if (working) {
+                                    currentEndpoint = ep;
+                                    GM_setValue(HLTB_ENDPOINT_KEY, ep);
+                                    break;
+                                }
                             }
                         }
 
-                        if (baboonData.data && baboonData.data.length > 0) {
-                            renderContent(baboonData.data[0]);
+                        if (!working) {
+                            content.textContent = 'Ошибка соединения с HLTB.';
+                            hltbBlock.style.height = `${content.scrollHeight + 30}px`;
+                            return;
+                        }
+
+                        let baboonData = working.data;
+                        let activeName = gameName;
+
+                        if ((!baboonData.count || baboonData.count === 0) && /[а-яё]/i.test(gameName)) {
+                            const appId = getAppId();
+                            if (appId) {
+                                const steamApiUrl = `https://api.steampowered.com/IStoreBrowseService/GetItems/v1?input_json=${encodeURIComponent(JSON.stringify({
+                                    ids: [{ appid: parseInt(appId, 10) }],
+                                    context: { language: 'english', country_code: 'US', steam_realm: 1 },
+                                    data_request: { include_basic_info: true }
+                                }))}`;
+                                try {
+                                    const steamResponse = await new Promise((resolve, reject) => {
+                                        GM_xmlhttpRequest({ method: 'GET', url: steamApiUrl, timeout: 10000, onload: resolve, onerror: reject, ontimeout: reject });
+                                    });
+                                    if (steamResponse.status === 200 && steamResponse.responseText) {
+                                        const steamData = JSON.parse(steamResponse.responseText);
+                                        const englishName = useUnescapeHtml(steamData?.response?.store_items?.[0]?.name || '').trim();
+                                        if (englishName && englishName !== gameName) {
+                                            activeName = englishName;
+                                            const secondResp = await postHltbSearch(working.ep, makeTerms(englishName), working.auth);
+                                            if (secondResp && secondResp.status === 200 && secondResp.responseText && !secondResp.responseText.trim().startsWith('<')) {
+                                                baboonData = JSON.parse(secondResp.responseText);
+                                            }
+                                        }
+                                    }
+                                } catch (e) {}
+                            }
+                        }
+
+                        if (baboonData.count > 0 && Array.isArray(baboonData.data) && baboonData.data.length > 0) {
+                            const matches = findPossibleMatches(activeName, baboonData.data);
+                            if (matches.length === 1 || (matches[0] && matches[0].percentage >= 92)) {
+                                renderContent(matches[0], matches);
+                            } else if (matches.length > 1) {
+                                renderPossibleMatches(matches);
+                            } else {
+                                renderContent(baboonData.data[0]);
+                            }
                         } else {
                             renderContent(null);
                         }
                         hltbBlock.style.height = `${content.scrollHeight + 30}px`;
-
-                    } catch (e) {
-                        content.textContent = 'Ошибка сети HLTB.';
-                        hltbBlock.style.height = `${content.scrollHeight + 30}px`;
+                    } else {
+                        content.style.display = 'none';
+                        hltbBlock.style.height = '30px';
+                        hltbBlock.style.width = '30px';
+                        triangle.classList.remove('triangle-up');
+                        triangle.classList.add('triangle-down');
+                        triangle.style.borderBottom = 'none';
+                        triangle.style.borderTop = '5px solid #67c1f5';
                     }
-                } else {
-                    content.style.display = 'none';
-                    hltbBlock.style.height = '30px';
-                    hltbBlock.style.width = '30px';
-                    triangle.classList.remove('triangle-up');
-                    triangle.classList.add('triangle-down');
-                    triangle.style.borderBottom = 'none';
-                    triangle.style.borderTop = '5px solid #67c1f5';
+                };
+
+                title.onclick = handleClick;
+                triangle.onclick = handleClick;
+                window.addEventListener('resize', updateHltbPosition);
+
+                if (scriptsConfig.autoExpandHltb) {
+                    handleClick();
                 }
             };
 
-            title.onclick = handleClick;
-            triangle.onclick = handleClick;
-            window.addEventListener('resize', updateHltbPosition);
-
-            function normalizeGameName(name) { return name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-zа-яё0-9 _'\-!]/gi, '').toLowerCase().split(/\s+/).map(word => `"${word}"`).join(","); }
-            function findPossibleMatches(gameName, data) {
-                const cleanGameName = gameName.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-zа-яё0-9 _'\-!]/gi, '').toLowerCase();
-                return data.map(item => {
-                    const cleanItemName = item.game_name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-zа-яё0-9 _'\-!]/gi, '').toLowerCase();
-                    const similarity = calculateSimilarity(cleanGameName, cleanItemName);
-                    const startsWith = cleanItemName.startsWith(cleanGameName);
-                    return { ...item, percentage: similarity, startsWith: startsWith };
-                }).filter(item => item.percentage > 50 || item.startsWith).sort((a, b) => {
-                    if (a.startsWith && !b.startsWith) return -1;
-                    if (!a.startsWith && b.startsWith) return 1;
-                    return b.percentage - a.percentage;
-                }).slice(0, 5);
-            }
-            function calculateSimilarity(str1, str2) {
-                const len = Math.max(str1.length, str2.length);
-                if (len === 0) return 100;
-                const distance = levenshteinDistance(str1, str2);
-                return Math.round(((len - distance) / len) * 100);
-            }
-            function levenshteinDistance(str1, str2) {
-                const m = str1.length; const n = str2.length;
-                const dp = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
-                for (let i = 0; i <= m; i++) {
-                    for (let j = 0; j <= n; j++) {
-                        if (i === 0) dp[i][j] = j;
-                        else if (j === 0) dp[i][j] = i;
-                        else dp[i][j] = Math.min(dp[i - 1][j - 1] + (str1[i - 1] === str2[j - 1] ? 0 : 1), dp[i - 1][j] + 1, dp[i][j - 1] + 1);
+            const existingHeader = document.querySelector('#gameHeaderImageCtn');
+            if (existingHeader) {
+                mountHltb(existingHeader);
+            } else if (document.body) {
+                const obs = new MutationObserver((_m, o) => {
+                    const h = document.querySelector('#gameHeaderImageCtn');
+                    if (h) {
+                        o.disconnect();
+                        mountHltb(h);
                     }
-                }
-                return dp[m][n];
-            }
-            function getTextWidth(text, font) {
-                const canvas = document.createElement('canvas'); const context = canvas.getContext('2d');
-                context.font = font; return context.measureText(text).width;
-            }
-            function renderPossibleMatches(matches) {
-                content.innerHTML = '';
-                const title = document.createElement('div'); title.textContent = 'Возможные совпадения:';
-                title.style.color = '#67c1f5'; title.style.marginBottom = '10px'; content.appendChild(title);
-                const list = document.createElement('ul'); list.style.paddingLeft = '15px'; list.style.marginTop = '5px'; list.style.marginBottom = '0';
-                matches.forEach(match => {
-                    const li = document.createElement('li'); li.style.marginBottom = '8px';
-                    const link = document.createElement('a'); link.href = '#';
-                    link.textContent = `${match.game_name} (${match.percentage}%)`;
-                    link.style.color = '#c6d4df'; link.style.wordBreak = 'break-word'; link.style.textDecoration = 'none';
-                    link.onclick = () => { renderContent(match); hltbBlock.style.height = `${content.scrollHeight + 30}px`; return false; };
-                    li.appendChild(link); list.appendChild(li);
                 });
-                const noMatch = document.createElement('li'); noMatch.style.marginBottom = '8px';
-                const noMatchLink = document.createElement('a'); noMatchLink.href = '#';
-                noMatchLink.textContent = 'Ничего не подходит';
-                noMatchLink.style.color = '#c6d4df'; noMatchLink.style.wordBreak = 'break-word'; noMatchLink.style.textDecoration = 'none';
-                noMatchLink.onclick = () => { renderContent(null); hltbBlock.style.height = `${content.scrollHeight + 30}px`; return false; };
-                noMatch.appendChild(noMatchLink); list.appendChild(noMatch); content.appendChild(list);
-                let maxWidth = 0;
-                content.querySelectorAll('a').forEach(link => {
-                    const width = getTextWidth(link.textContent, window.getComputedStyle(link).font);
-                    if (width > maxWidth) maxWidth = width;
-                });
-                hltbBlock.style.width = `${Math.max(maxWidth + 40, 250)}px`;
-            }
-            function renderContent(entry) {
-                content.innerHTML = '';
-                if (!entry) { content.textContent = 'Игра не найдена в базе HLTB'; return; }
-                const titleLink = document.createElement('a');
-                titleLink.href = `https://howlongtobeat.com/game/${entry.game_id}`; titleLink.target = '_blank';
-                titleLink.textContent = entry.game_name || 'Без названия';
-                titleLink.style.color = '#67c1f5'; titleLink.style.wordBreak = 'break-word'; content.appendChild(titleLink);
-                const list = document.createElement('ul');
-                list.style.paddingLeft = '15px'; list.style.marginTop = '5px'; list.style.marginBottom = '0';
-                const times = [
-                    { label: 'Только сюжет', time: entry.comp_main, count: entry.comp_main_count },
-                    { label: 'Сюжет + доп.', time: entry.comp_plus, count: entry.comp_plus_count },
-                    { label: 'Комплеционист', time: entry.comp_100, count: entry.comp_100_count },
-                    { label: 'Все стили', time: entry.comp_all, count: entry.comp_all_count }
-                ];
-                times.forEach(time => {
-                    const li = document.createElement('li'); li.style.marginBottom = '8px';
-                    const timeText = time.time ? formatTime(time.time) : "X";
-                    li.innerHTML = `${time.label}: <span style="color: #fff;">${timeText}</span> (${time.count} чел.)`;
-                    list.appendChild(li);
-                });
-                content.appendChild(list);
-                let maxWidth = 0;
-                content.querySelectorAll('li').forEach(child => {
-                    const width = getTextWidth(child.textContent, window.getComputedStyle(child).font);
-                    if (width > maxWidth) maxWidth = width;
-                });
-                hltbBlock.style.width = `${Math.max(maxWidth + 30, 200)}px`;
-                hltbBlock.style.whiteSpace = 'nowrap';
-            }
-            function formatTime(seconds) {
-                const hours = Math.floor(seconds / 3600); const minutes = Math.round((seconds % 3600) / 60);
-                if (hours === 0) return `${minutes} м.`;
-                else if (hours + (minutes / 60) >= hours + 0.5) return `${hours + 1} ч.`;
-                else return `${hours} ч.`;
-            }
-            function getGameName() {
-                return document.querySelector('.apphub_AppName').textContent.trim();
-            }
-
-            if (scriptsConfig.autoExpandHltb) {
-                handleClick();
+                obs.observe(document.body, { childList: true, subtree: true });
+                setTimeout(() => obs.disconnect(), 8000);
             }
         })();
     }
@@ -4429,24 +4921,15 @@
     // Скрипт для страницы игры (ZOG; получение сведений о наличии русификаторов) | https://store.steampowered.com/app/*
     if (window.location.pathname.includes('/app/') && scriptsConfig.zogInfo) {
         (async function() {
-            const zogBlock = document.createElement('div');
-            Object.assign(zogBlock.style, {
-                position: 'absolute', left: 'calc(100% + 10px)', width: '30px', height: '30px',
-                background: 'rgba(27, 40, 56, 0.95)', padding: '15px', borderRadius: '4px',
-                border: '1px solid #3c3c3c', boxShadow: '0 0 10px rgba(0, 0, 0, 0.5)',
-                zIndex: '2', fontFamily: 'Arial, sans-serif', overflow: 'hidden',
-                transition: 'all 0.3s ease', visibility: 'hidden', opacity: '0'
-            });
-
-            let hltbBlockElement, hltbObserverInstance, hltbTransitionHandlerFunc,
-                russianIndicatorsNode, russianIndicatorsObserverInstance,
-                gameHeaderImageCtnNode, gameHeaderImageCtnObserverInstance;
-            let isFirstUpdate = true;
+            const ZOG_DB_NAME = 'USE_ZogAlphaDB_v1';
+            const ZOG_STORE_NAME = 'kv';
+            const ZOG_CACHE_TTL = 24 * 60 * 60 * 1000;
+            const memoryAlphaCache = new Map();
 
             const alphabetMap = {
-                'a': 1, 'b': 2, 'c': 3, 'd': 4, 'e': 5, 'f': 6, 'g': 7, 'h': 8, 'i': 9, 'j': 10,
-                'k': 11, 'l': 12, 'm': 13, 'n': 14, 'o': 15, 'p': 16, 'q': 17, 'r': 18, 's': 19,
-                't': 20, 'u': 21, 'v': 22, 'w': 23, 'x': 24, 'y': 25, 'z': 26, '#': 0
+                a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10,
+                k: 11, l: 12, m: 13, n: 14, o: 15, p: 16, q: 17, r: 18, s: 19,
+                t: 20, u: 21, v: 22, w: 23, x: 24, y: 25, z: 26, '#': 0
             };
             const russianAlphabetMap = {
                 'а': 1, 'б': 2, 'в': 3, 'г': 4, 'д': 5, 'е': 6, 'ё': 6, 'ж': 7, 'з': 8, 'и': 9,
@@ -4455,328 +4938,650 @@
                 'ю': 27, 'я': 28
             };
 
-            const updatePosition = () => {
-                const localHltbBlock = document.querySelector('#gameHeaderImageCtn > div[style*="background: rgba(27, 40, 56, 0.95)"]');
-                const localRussianIndicators = document.querySelector('#gameHeaderImageCtn > div[style*="position: absolute; top: -10px; left: calc(100% + 10px);"]');
-                if (localHltbBlock && scriptsConfig.hltbData) {
-                    zogBlock.style.top = `${localHltbBlock.offsetTop + localHltbBlock.offsetHeight + 16}px`;
-                } else if (localRussianIndicators && scriptsConfig.gamePage) {
-                    zogBlock.style.top = `${localRussianIndicators.offsetTop + localRussianIndicators.offsetHeight + 16}px`;
-                } else {
-                    if (document.querySelector('#gameHeaderImageCtn')) zogBlock.style.top = '0px';
-                }
-                zogBlock.style.left = 'calc(100% + 10px)';
-                zogBlock.style.zIndex = '2';
-                if (isFirstUpdate) {
-                    requestAnimationFrame(() => {
-                        zogBlock.style.visibility = 'visible';
-                        zogBlock.style.opacity = '1';
+            const openZogDb = () => new Promise((resolve, reject) => {
+                const req = indexedDB.open(ZOG_DB_NAME, 1);
+                req.onupgradeneeded = () => {
+                    if (!req.result.objectStoreNames.contains(ZOG_STORE_NAME)) {
+                        req.result.createObjectStore(ZOG_STORE_NAME);
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+
+            const readZogBucket = async (key) => {
+                if (memoryAlphaCache.has(key)) return memoryAlphaCache.get(key);
+                try {
+                    const db = await openZogDb();
+                    const val = await new Promise((resolve) => {
+                        const tx = db.transaction(ZOG_STORE_NAME, 'readonly');
+                        const req = tx.objectStore(ZOG_STORE_NAME).get(key);
+                        req.onsuccess = () => resolve(req.result);
+                        req.onerror = () => resolve(undefined);
                     });
-                    isFirstUpdate = false;
+                    if (val) memoryAlphaCache.set(key, val);
+                    return val;
+                } catch (e) {
+                    return undefined;
                 }
             };
 
-            const manageHltbObserver = () => {
-                const currentHltbBlock = document.querySelector('#gameHeaderImageCtn > div[style*="background: rgba(27, 40, 56, 0.95)"]');
-                if (currentHltbBlock) {
-                    if (currentHltbBlock !== hltbBlockElement) {
-                        if (hltbObserverInstance) hltbObserverInstance.disconnect();
-                        if (hltbBlockElement && hltbTransitionHandlerFunc) hltbBlockElement.removeEventListener('transitionend', hltbTransitionHandlerFunc);
-                        hltbBlockElement = currentHltbBlock;
-                        if (scriptsConfig.hltbData) {
-                            hltbObserverInstance = new ResizeObserver(updatePosition);
-                            hltbObserverInstance.observe(hltbBlockElement);
-                            hltbTransitionHandlerFunc = updatePosition;
-                            hltbBlockElement.addEventListener('transitionend', hltbTransitionHandlerFunc);
+            const writeZogBucket = async (key, bucket) => {
+                memoryAlphaCache.set(key, bucket);
+                try {
+                    const db = await openZogDb();
+                    await new Promise((resolve) => {
+                        const tx = db.transaction(ZOG_STORE_NAME, 'readwrite');
+                        tx.objectStore(ZOG_STORE_NAME).put(bucket, key);
+                        tx.oncomplete = () => resolve();
+                        tx.onerror = () => resolve();
+                    });
+                } catch (e) {}
+            };
+
+            const formatDisplayTitle = (raw) => {
+                const t = String(raw || '').trim();
+                const m = t.match(/,\s+(The|An|A)\s*$/i);
+                return m ? `${m[1]} ${t.replace(/,\s+(The|An|A)\s*$/i, '').trim()}` : t;
+            };
+
+            const normalizeZogHref = (rawHref) => {
+                let url = String(rawHref || '')
+                    .trim()
+                    .replace('forum.zoneofgames.ru', 'www.zoneofgames.ru')
+                    .replace('/rd.php?', '')
+                    .replace(/^\/\//, 'https://');
+                if (!url) return '';
+                if (url.startsWith('/')) url = `https://www.zoneofgames.ru${url}`;
+                return url;
+            };
+
+            const normalizeStr = (s, stripArticles) => {
+                let res = String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+                if (stripArticles) res = res.replace(/\b(the|a|an)\b/gi, '');
+                return res.replace(/[^a-zа-яё0-9 _'\-!]/gi, ' ').replace(/\s+/g, ' ').toLowerCase().trim();
+            };
+
+            const levenshtein = (a, b) => {
+                const m = a.length;
+                const n = b.length;
+                if (m === 0) return n;
+                if (n === 0) return m;
+                let prev = new Array(n + 1);
+                let curr = new Array(n + 1);
+                for (let j = 0; j <= n; j++) prev[j] = j;
+                for (let i = 1; i <= m; i++) {
+                    curr[0] = i;
+                    const chA = a.charCodeAt(i - 1);
+                    for (let j = 1; j <= n; j++) {
+                        const cost = chA === b.charCodeAt(j - 1) ? 0 : 1;
+                        curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+                    }
+                    const tmp = prev;
+                    prev = curr;
+                    curr = tmp;
+                }
+                return prev[n];
+            };
+
+            const calcSimilarity = (a, b) => {
+                if (!a || !b) return 0;
+                if (a === b) return 100;
+                const maxLen = Math.max(a.length, b.length);
+                return Math.round(((maxLen - levenshtein(a, b)) / maxLen) * 100);
+            };
+
+            const fetchAlphabetPage = async (cacheKey, url, forceRefresh = false) => {
+                const cached = await readZogBucket(cacheKey);
+                if (!forceRefresh && cached && Array.isArray(cached.entries) && cached.entries.length > 0 && Date.now() - cached.updatedAt < ZOG_CACHE_TTL) {
+                    return cached.entries;
+                }
+                try {
+                    const response = await new Promise((resolve, reject) => {
+                        GM_xmlhttpRequest({
+                            method: 'GET',
+                            url,
+                            timeout: 15000,
+                            headers: { 'Referer': 'https://www.zoneofgames.ru/' },
+                            onload: resolve,
+                            onerror: reject,
+                            ontimeout: reject
+                        });
+                    });
+                    if (response.status >= 200 && response.status < 400 && response.responseText) {
+                        const doc = new DOMParser().parseFromString(response.responseText, 'text/html');
+                        const entries = [];
+                        const seen = new Set();
+                        doc.querySelectorAll('td.gameinfoblock a').forEach(link => {
+                            const path = (link.getAttribute('href') || '').trim();
+                            if (!path || seen.has(path)) return;
+                            const rawTitle = (link.textContent || '').trim();
+                            if (!rawTitle) return;
+                            seen.add(path);
+                            entries.push({ title: formatDisplayTitle(rawTitle), path });
+                        });
+                        if (entries.length > 0) {
+                            await writeZogBucket(cacheKey, { updatedAt: Date.now(), entries });
+                            return entries;
                         }
                     }
-                } else {
-                    if (hltbObserverInstance) hltbObserverInstance.disconnect();
-                    if (hltbBlockElement && hltbTransitionHandlerFunc) hltbBlockElement.removeEventListener('transitionend', hltbTransitionHandlerFunc);
-                    hltbBlockElement = hltbObserverInstance = hltbTransitionHandlerFunc = null;
+                } catch (e) {
+                    console.error(`Ошибка при загрузке страницы '${url}':`, e);
                 }
+                return cached?.entries || [];
             };
 
-            const manageRussianIndicatorsObserver = () => {
-                const currentIndicators = document.querySelector('#gameHeaderImageCtn > div[style*="position: absolute; top: -10px; left: calc(100% + 10px);"]');
-                if (currentIndicators) {
-                    if (currentIndicators !== russianIndicatorsNode) {
-                        if (russianIndicatorsObserverInstance) russianIndicatorsObserverInstance.disconnect();
-                        russianIndicatorsNode = currentIndicators;
-                        if (scriptsConfig.gamePage) {
-                            russianIndicatorsObserverInstance = new MutationObserver(mutations => mutations.forEach(m => { if (m.type === 'attributes' && m.attributeName === 'style') updatePosition(); }));
-                            russianIndicatorsObserverInstance.observe(russianIndicatorsNode, { attributes: true, attributeFilter: ['style'] });
-                        }
-                    }
-                } else {
-                    if (russianIndicatorsObserverInstance) russianIndicatorsObserverInstance.disconnect();
-                    russianIndicatorsNode = russianIndicatorsObserverInstance = null;
-                }
+            const getAppId = () => {
+                const m = unsafeWindow.location.pathname.match(/\/app\/(\d+)/);
+                return m ? m[1] : null;
             };
+            const getGameName = () => document.querySelector('#appHubAppName, .apphub_AppName')?.textContent?.trim() || '';
 
-            const initDynamicElementObservers = () => {
-                manageHltbObserver();
-                manageRussianIndicatorsObserver();
-            };
-
-            const setupPageChangeObservers = () => {
-                gameHeaderImageCtnNode = document.querySelector('#gameHeaderImageCtn');
-                if (!gameHeaderImageCtnNode) return;
-                if (gameHeaderImageCtnObserverInstance) gameHeaderImageCtnObserverInstance.disconnect();
-                gameHeaderImageCtnObserverInstance = new MutationObserver(mutations => {
-                    if (mutations.some(m => m.type === 'childList')) {
-                        initDynamicElementObservers();
-                        updatePosition();
-                    }
-                });
-                gameHeaderImageCtnObserverInstance.observe(gameHeaderImageCtnNode, { childList: true, subtree: true });
-                initDynamicElementObservers();
-            };
-
-            const title = document.createElement('div');
-            Object.assign(title.style, { fontSize: '12px', fontWeight: 'bold', color: '#67c1f5', marginBottom: '10px', cursor: 'pointer' });
-            title.textContent = 'ZOG';
-
-            const content = document.createElement('div');
-            Object.assign(content.style, { display: 'none', color: '#c6d4df', fontSize: '14px', maxWidth: '300px', overflowY: 'auto', whiteSpace: 'normal', lineHeight: '1.4', padding: '0 5px' });
-
-            const arrow = document.createElement('div');
-            Object.assign(arrow.style, { position: 'absolute', bottom: '5px', left: '50%', width: '0', height: '0', borderLeft: '5px solid transparent', borderRight: '5px solid transparent', borderTop: '5px solid #67c1f5', cursor: 'pointer', transition: 'transform 0.3s ease', transform: 'translateX(-50%)' });
-
-zogBlock.append(arrow, title, content);
-
-const headerCtn = document.querySelector('#gameHeaderImageCtn');
-if (headerCtn) {
-    headerCtn.style.position = 'relative';
-    headerCtn.style.zIndex = '2005';
-
-    const topContentParent = headerCtn.closest('.page_content, .page_top_area');
-    if (topContentParent) {
-        topContentParent.style.overflow = 'visible';
-        topContentParent.style.position = 'relative';
-        topContentParent.style.zIndex = '2004';
-    }
-
-    headerCtn.appendChild(zogBlock);
-}
-
-            await new Promise(resolve => setTimeout(resolve, 10));
-            setupPageChangeObservers();
-            updatePosition();
-
-            const toggleBlock = async (el) => content.style.display === 'none' ? await expandBlock(el) : collapseBlock(el);
-            title.onclick = () => toggleBlock(arrow);
-            arrow.onclick = () => toggleBlock(arrow);
-
-            async function expandBlock(arrowElement) {
-                Object.assign(zogBlock.style, { transition: 'width 0.3s ease, height 0.3s ease', width: '300px', height: '40px' });
-                arrowElement.style.transform = 'translateX(-50%) rotate(180deg)';
-                await new Promise(resolve => setTimeout(resolve, 300));
-                content.style.display = 'block';
-                content.textContent = 'Запрос названия игры...';
-                await new Promise(r => requestAnimationFrame(r));
-                const englishName = await getEnglishGameName(getAppId()) || getGameName();
-                content.textContent = 'Поиск на Zone of Games...';
-                await new Promise(r => requestAnimationFrame(r));
+            const getEnglishGameName = async (appId) => {
+                if (!appId) return null;
+                const url = `https://api.steampowered.com/IStoreBrowseService/GetItems/v1?input_json=${encodeURIComponent(JSON.stringify({
+                    ids: [{ appid: parseInt(appId, 10) }],
+                    context: { language: 'english', country_code: 'US', steam_realm: 1 },
+                    data_request: { include_basic_info: true }
+                }))}`;
                 try {
-                    const possibleMatches = await findGamesOnZog(englishName);
-                    renderPossibleMatches(possibleMatches, englishName);
-                    zogBlock.style.height = `${content.scrollHeight + 40}px`;
-                    updatePosition();
-                } catch (error) {
-                    console.error("ZOG Search Error:", error);
-                    content.textContent = 'Ошибка поиска на ZOG.';
-                }
-            }
-
-            function collapseBlock(arrowElement) {
-                Object.assign(zogBlock.style, { transition: 'width 0.3s ease, height 0.3s ease', width: '30px', height: '30px' });
-                arrowElement.style.transform = 'translateX(-50%) rotate(0deg)';
-                content.style.display = 'none';
-                content.innerHTML = '';
-                updatePosition();
-            }
-
-            async function getEnglishGameName(appId) {
-                const url = `https://api.steampowered.com/IStoreBrowseService/GetItems/v1?input_json=${JSON.stringify({ ids: [{ appid: parseInt(appId) }], context: { language: "english", country_code: "US" }, data_request: { include_basic_info: true } })}`;
-                try {
-                    const response = await new Promise((resolve, reject) => GM_xmlhttpRequest({ method: "GET", url, onload: resolve, onerror: reject, ontimeout: reject }));
-                    if (response.status === 200) return JSON.parse(response.responseText).response?.store_items?.[0]?.name;
-                } catch (e) { console.error('Ошибка при запросе к Steam API:', e); }
+                    const response = await new Promise((resolve, reject) =>
+                        GM_xmlhttpRequest({ method: 'GET', url, timeout: 10000, onload: resolve, onerror: reject, ontimeout: reject })
+                    );
+                    if (response.status === 200 && response.responseText) {
+                        const raw = JSON.parse(response.responseText)?.response?.store_items?.[0]?.name;
+                        return raw ? useUnescapeHtml(raw).trim() : null;
+                    }
+                } catch (e) {}
                 return null;
-            }
+            };
 
-            async function findGamesOnZog(gameName) {
-                const isRussian = /[а-яё]/i.test(gameName);
+            const searchGamesOnZog = async (gameName, forceRefresh = false) => {
+                const trimmed = String(gameName || '').replace(/^[^a-zа-яё0-9]+/i, '').trim();
+                if (!trimmed) return [];
+
+                const isRussian = /[а-яё]/i.test(trimmed.charAt(0));
                 const activeMap = isRussian ? russianAlphabetMap : alphabetMap;
                 const articles = ['the', 'a', 'an'];
-                const words = gameName.toLowerCase().split(' ');
+                const words = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
                 const searchLetters = new Set();
-
-                if (!isRussian && articles.includes(words[0]) && words.length > 1) {
-                    searchLetters.add(words[0][0]);
-                    if (activeMap[words[1][0]]) searchLetters.add(words[1][0]);
-                } else {
-                    let firstChar = gameName.toLowerCase().charAt(0);
-                    searchLetters.add(activeMap.hasOwnProperty(firstChar) ? firstChar : '#');
+                const rawFirstChar = String(gameName || '').trim().toLowerCase().charAt(0);
+                if (rawFirstChar && !/[a-zа-яё]/i.test(rawFirstChar)) {
+                    searchLetters.add('#');
                 }
 
-                const allGamesFound = [];
-                const uniquePaths = new Set();
+                if (!isRussian && words.length > 1 && articles.includes(words[0])) {
+                    searchLetters.add(words[0][0]);
+                    const secondFirst = words[1].replace(/^[^a-z0-9]+/i, '').charAt(0);
+                    if (secondFirst) {
+                        searchLetters.add(Object.prototype.hasOwnProperty.call(activeMap, secondFirst) ? secondFirst : '#');
+                    }
+                } else {
+                    const firstChar = trimmed.toLowerCase().charAt(0);
+                    searchLetters.add(Object.prototype.hasOwnProperty.call(activeMap, firstChar) ? firstChar : '#');
+                }
+
+                const tasks = [];
                 for (const letter of searchLetters) {
-                    const isNonAlpha = letter === '#';
                     const pageNum = activeMap[letter];
                     if (pageNum === undefined) continue;
-                    const baseUrl = isNonAlpha ? 'https://www.zoneofgames.ru/games/eng/' : (isRussian ? 'https://www.zoneofgames.ru/games/rus/' : 'https://www.zoneofgames.ru/games/eng/');
-                    const url = `${baseUrl}${pageNum}/`;
-                    try {
-                        const response = await new Promise((resolve, reject) => GM_xmlhttpRequest({ method: 'GET', url, onload: resolve, onerror: reject }));
-                        const doc = new DOMParser().parseFromString(response.responseText, 'text/html');
-                        doc.querySelectorAll('td.gameinfoblock a').forEach(link => {
-                            const path = link.getAttribute('href');
-                            if (path && !uniquePaths.has(path)) {
-                                const rawTitle = link.textContent.trim();
-                                const articleMatch = rawTitle.match(/,\s+(The|An|A)$/i);
-                                let title = articleMatch ? `${articleMatch[1]} ${rawTitle.replace(articleMatch[0], '').trim()}` : rawTitle;
-                                allGamesFound.push({ title, path });
-                                uniquePaths.add(path);
-                            }
-                        });
-                    } catch (e) { console.error(`Ошибка при загрузке страницы '${url}':`, e); }
+                    if (letter === '#') {
+                        tasks.push(fetchAlphabetPage('eng_0_v2', 'https://www.zoneofgames.ru/games/eng/0/', forceRefresh));
+                    } else if (isRussian) {
+                        tasks.push(fetchAlphabetPage(`rus_${pageNum}`, `https://www.zoneofgames.ru/games/rus/${pageNum}/`, forceRefresh));
+                    } else {
+                        tasks.push(fetchAlphabetPage(`eng_${pageNum}`, `https://www.zoneofgames.ru/games/eng/${pageNum}/`, forceRefresh));
+                    }
                 }
-                return allGamesFound;
-            }
 
-            async function fetchAndRenderLocalizations(gamePath) {
-                const fullUrl = `https://www.zoneofgames.ru${gamePath}`;
-                content.innerHTML = 'Загрузка русификаторов...';
-                try {
-                    const response = await new Promise((resolve, reject) => GM_xmlhttpRequest({ method: 'GET', url: fullUrl, onload: resolve, onerror: reject }));
-                    const doc = new DOMParser().parseFromString(response.responseText, 'text/html');
-                    const localizations = [];
-                    const translationLabel = Array.from(doc.querySelectorAll('b')).find(b => b.textContent.trim() === 'Переводы:');
-                    if (translationLabel) {
-                        const table = translationLabel.closest('table');
-                        if (table) {
-                            table.querySelectorAll('tr').forEach(row => {
+                const pageLists = await Promise.all(tasks);
+                const found = [];
+                const seenPaths = new Set();
+                for (const list of pageLists) {
+                    for (const entry of list) {
+                        if (!seenPaths.has(entry.path)) {
+                            seenPaths.add(entry.path);
+                            found.push(entry);
+                        }
+                    }
+                }
+
+                const cleanFull = normalizeStr(gameName, false);
+                const cleanNoArt = normalizeStr(gameName, true) || cleanFull;
+
+                return found
+                    .map(item => {
+                        const itemFull = normalizeStr(item.title, false);
+                        const itemNoArt = normalizeStr(item.title, true) || itemFull;
+                        let pct = Math.max(calcSimilarity(cleanFull, itemFull), calcSimilarity(cleanNoArt, itemNoArt));
+                        const startsWith =
+                            itemFull.startsWith(cleanFull) ||
+                            cleanFull.startsWith(itemFull) ||
+                            itemNoArt.startsWith(cleanNoArt) ||
+                            cleanNoArt.startsWith(itemNoArt);
+                        const includes =
+                            (itemNoArt.includes(cleanNoArt) && cleanNoArt.length >= 4) ||
+                            (cleanNoArt.includes(itemNoArt) && itemNoArt.length >= 4);
+
+                        if (startsWith && pct < 85) pct = 85;
+                        else if (includes && pct < 74) pct = 74;
+
+                        return { item, percentage: pct, startsWith };
+                    })
+                    .filter(m => m.percentage >= 45 || m.startsWith)
+                    .sort((a, b) => {
+                        if (b.percentage !== a.percentage) return b.percentage - a.percentage;
+                        if (a.startsWith && !b.startsWith) return -1;
+                        if (!a.startsWith && b.startsWith) return 1;
+                        return 0;
+                    })
+                    .slice(0, 8);
+            };
+
+            const mountZog = (headerCtn) => {
+                if (headerCtn.querySelector('.use-zog-block')) return;
+
+                const zogBlock = document.createElement('div');
+                zogBlock.className = 'use-zog-block';
+                Object.assign(zogBlock.style, {
+                    position: 'absolute', left: 'calc(100% + 10px)', width: '30px', height: '30px',
+                    background: 'rgba(27, 40, 56, 0.95)', padding: '15px', borderRadius: '4px',
+                    border: '1px solid #3c3c3c', boxShadow: '0 0 10px rgba(0, 0, 0, 0.5)',
+                    zIndex: '2', fontFamily: 'Arial, sans-serif', overflow: 'hidden',
+                    transition: 'all 0.3s ease', visibility: 'hidden', opacity: '0'
+                });
+
+                let hltbBlockElement, hltbObserverInstance, hltbTransitionHandlerFunc,
+                    russianIndicatorsNode, russianIndicatorsObserverInstance,
+                    gameHeaderImageCtnObserverInstance;
+                let isFirstUpdate = true;
+                let lastMatches = [];
+
+                const findHltb = () =>
+                    document.querySelector('#gameHeaderImageCtn .use-hltb-block') ||
+                    document.querySelector('#gameHeaderImageCtn > div[style*="background: rgba(27, 40, 56, 0.95)"]');
+                const findRus = () =>
+                    document.querySelector('#gameHeaderImageCtn .use-rus-indicator-container') ||
+                    document.querySelector('#gameHeaderImageCtn > div[style*="position: absolute; top: -10px; left: calc(100% + 10px);"]');
+
+                const updatePosition = () => {
+                    const localHltbBlock = findHltb();
+                    const localRussianIndicators = findRus();
+                    if (localHltbBlock && localHltbBlock !== zogBlock && scriptsConfig.hltbData) {
+                        zogBlock.style.top = `${localHltbBlock.offsetTop + localHltbBlock.offsetHeight + 16}px`;
+                    } else if (localRussianIndicators && scriptsConfig.gamePage) {
+                        zogBlock.style.top = `${localRussianIndicators.offsetTop + localRussianIndicators.offsetHeight + 16}px`;
+                    } else if (document.querySelector('#gameHeaderImageCtn')) {
+                        zogBlock.style.top = '0px';
+                    }
+                    zogBlock.style.left = 'calc(100% + 10px)';
+                    zogBlock.style.zIndex = '2';
+                    if (isFirstUpdate) {
+                        requestAnimationFrame(() => {
+                            zogBlock.style.visibility = 'visible';
+                            zogBlock.style.opacity = '1';
+                        });
+                        isFirstUpdate = false;
+                    }
+                };
+
+                const manageHltbObserver = () => {
+                    const currentHltbBlock = findHltb();
+                    if (currentHltbBlock && currentHltbBlock !== zogBlock) {
+                        if (currentHltbBlock !== hltbBlockElement) {
+                            if (hltbObserverInstance) hltbObserverInstance.disconnect();
+                            if (hltbBlockElement && hltbTransitionHandlerFunc) hltbBlockElement.removeEventListener('transitionend', hltbTransitionHandlerFunc);
+                            hltbBlockElement = currentHltbBlock;
+                            if (scriptsConfig.hltbData) {
+                                hltbObserverInstance = new ResizeObserver(updatePosition);
+                                hltbObserverInstance.observe(hltbBlockElement);
+                                hltbTransitionHandlerFunc = updatePosition;
+                                hltbBlockElement.addEventListener('transitionend', hltbTransitionHandlerFunc);
+                            }
+                        }
+                    } else {
+                        if (hltbObserverInstance) hltbObserverInstance.disconnect();
+                        if (hltbBlockElement && hltbTransitionHandlerFunc) hltbBlockElement.removeEventListener('transitionend', hltbTransitionHandlerFunc);
+                        hltbBlockElement = hltbObserverInstance = hltbTransitionHandlerFunc = null;
+                    }
+                };
+
+                const manageRussianIndicatorsObserver = () => {
+                    const currentIndicators = findRus();
+                    if (currentIndicators) {
+                        if (currentIndicators !== russianIndicatorsNode) {
+                            if (russianIndicatorsObserverInstance) russianIndicatorsObserverInstance.disconnect();
+                            russianIndicatorsNode = currentIndicators;
+                            if (scriptsConfig.gamePage) {
+                                russianIndicatorsObserverInstance = new MutationObserver(mutations => {
+                                    if (mutations.some(m => m.type === 'attributes' && m.attributeName === 'style')) updatePosition();
+                                });
+                                russianIndicatorsObserverInstance.observe(russianIndicatorsNode, { attributes: true, attributeFilter: ['style'] });
+                            }
+                        }
+                    } else {
+                        if (russianIndicatorsObserverInstance) russianIndicatorsObserverInstance.disconnect();
+                        russianIndicatorsNode = russianIndicatorsObserverInstance = null;
+                    }
+                };
+
+                const setupPageChangeObservers = () => {
+                    const node = document.querySelector('#gameHeaderImageCtn');
+                    if (!node) return;
+                    if (gameHeaderImageCtnObserverInstance) gameHeaderImageCtnObserverInstance.disconnect();
+                    gameHeaderImageCtnObserverInstance = new MutationObserver(mutations => {
+                        if (mutations.some(m => m.type === 'childList')) {
+                            manageHltbObserver();
+                            manageRussianIndicatorsObserver();
+                            updatePosition();
+                        }
+                    });
+                    gameHeaderImageCtnObserverInstance.observe(node, { childList: true, subtree: true });
+                    manageHltbObserver();
+                    manageRussianIndicatorsObserver();
+                };
+
+                const titleRow = document.createElement('div');
+                Object.assign(titleRow.style, { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px', gap: '6px' });
+
+                const title = document.createElement('div');
+                Object.assign(title.style, { fontSize: '12px', fontWeight: 'bold', color: '#67c1f5', cursor: 'pointer' });
+                title.textContent = 'ZOG';
+
+                const refreshBtn = document.createElement('button');
+                refreshBtn.type = 'button';
+                refreshBtn.textContent = '⟳';
+                refreshBtn.title = 'Обновить каталог ZoG без кэша';
+                Object.assign(refreshBtn.style, {
+                    display: 'none', background: '#1f2937', border: '1px solid #354457', color: '#c6d4df',
+                    borderRadius: '3px', padding: '1px 6px', fontSize: '11px', cursor: 'pointer', lineHeight: '1.3'
+                });
+                titleRow.append(title, refreshBtn);
+
+                const content = document.createElement('div');
+                Object.assign(content.style, { display: 'none', color: '#c6d4df', fontSize: '14px', maxWidth: '300px', maxHeight: '380px', overflowY: 'auto', whiteSpace: 'normal', lineHeight: '1.4', padding: '0 5px' });
+
+                const arrow = document.createElement('div');
+                Object.assign(arrow.style, { position: 'absolute', bottom: '5px', left: '50%', width: '0', height: '0', borderLeft: '5px solid transparent', borderRight: '5px solid transparent', borderTop: '5px solid #67c1f5', cursor: 'pointer', transition: 'transform 0.3s ease', transform: 'translateX(-50%)' });
+
+                zogBlock.append(arrow, titleRow, content);
+
+                headerCtn.style.position = 'relative';
+                headerCtn.style.zIndex = '2005';
+                const topContentParent = headerCtn.closest('.page_content, .page_top_area');
+                if (topContentParent) {
+                    topContentParent.style.overflow = 'visible';
+                    topContentParent.style.position = 'relative';
+                    topContentParent.style.zIndex = '2004';
+                }
+                headerCtn.appendChild(zogBlock);
+
+                setTimeout(() => {
+                    setupPageChangeObservers();
+                    updatePosition();
+                }, 10);
+
+                const adjustHeight = () => {
+                    zogBlock.style.height = `${Math.min(content.scrollHeight + 48, 440)}px`;
+                    updatePosition();
+                };
+
+                const renderContent = (entry) => {
+                    content.innerHTML = '';
+                    if (!entry) {
+                        content.textContent = 'Игра не найдена в базе ZOG';
+                        adjustHeight();
+                        return;
+                    }
+                    const topRow = document.createElement('div');
+                    topRow.style.cssText = 'display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:6px;';
+
+                    const titleLink = Object.assign(document.createElement('a'), {
+                        href: entry.url, target: '_blank', rel: 'noopener noreferrer', textContent: entry.title || 'Без названия'
+                    });
+                    Object.assign(titleLink.style, { color: '#67c1f5', wordBreak: 'break-word', textDecoration: 'none', fontWeight: 'bold' });
+                    topRow.appendChild(titleLink);
+
+                    if (lastMatches.length > 1) {
+                        const backBtn = document.createElement('a');
+                        backBtn.href = '#';
+                        backBtn.textContent = 'Другие';
+                        backBtn.style.cssText = 'color:#8f98a0;font-size:11px;flex-shrink:0;text-decoration:none;border:1px solid #3c4f65;padding:1px 5px;border-radius:3px;';
+                        backBtn.onclick = (e) => {
+                            e.preventDefault();
+                            renderPossibleMatches(lastMatches);
+                        };
+                        topRow.appendChild(backBtn);
+                    }
+                    content.appendChild(topRow);
+
+                    const list = document.createElement('ul');
+                    Object.assign(list.style, { paddingLeft: '15px', marginTop: '5px', marginBottom: '0' });
+                    if (entry.localizations?.length > 0) {
+                        entry.localizations.forEach(loc => {
+                            const li = document.createElement('li');
+                            li.style.marginBottom = '8px';
+                            const link = Object.assign(document.createElement('a'), {
+                                href: loc.link,
+                                target: '_blank',
+                                rel: 'noopener noreferrer',
+                                textContent: loc.size ? `${loc.name} (${loc.size})` : loc.name
+                            });
+                            Object.assign(link.style, { color: '#c6d4df', wordBreak: 'break-word', textDecoration: 'none' });
+                            li.appendChild(link);
+                            list.appendChild(li);
+                        });
+                    } else {
+                        const li = Object.assign(document.createElement('li'), { textContent: 'Русификаторы отсутствуют' });
+                        li.style.color = '#999';
+                        list.appendChild(li);
+                    }
+                    content.appendChild(list);
+                    adjustHeight();
+                };
+
+                const fetchAndRenderLocalizations = async (gamePath) => {
+                    const fullUrl = normalizeZogHref(gamePath);
+                    content.textContent = 'Загрузка русификаторов...';
+                    adjustHeight();
+                    try {
+                        const response = await new Promise((resolve, reject) =>
+                            GM_xmlhttpRequest({
+                                method: 'GET',
+                                url: fullUrl,
+                                timeout: 15000,
+                                headers: { 'Referer': 'https://www.zoneofgames.ru/' },
+                                onload: resolve,
+                                onerror: reject,
+                                ontimeout: reject
+                            })
+                        );
+                        if (response.status < 200 || response.status >= 400 || !response.responseText) {
+                            throw new Error(`HTTP ${response.status}`);
+                        }
+                        const doc = new DOMParser().parseFromString(response.responseText, 'text/html');
+                        const locsMap = new Map();
+
+                        const addLoc = (rawHref, rawName, rawSize) => {
+                            const link = normalizeZogHref(rawHref);
+                            if (!link || link === fullUrl) return;
+                            const name = String(rawName || '').replace(/\s+/g, ' ').trim().replace(/(\s)-(\s)/g, ' — ');
+                            if (!name) return;
+                            if (!locsMap.has(link)) {
+                                locsMap.set(link, { name, size: String(rawSize || '').trim(), link });
+                            }
+                        };
+
+                        const translationLabel = Array.from(doc.querySelectorAll('b')).find(b => (b.textContent || '').trim() === 'Переводы:');
+                        if (translationLabel) {
+                            const table = translationLabel.closest('table');
+                            table?.querySelectorAll('tr').forEach(row => {
                                 const linkEl = row.querySelector('a');
-                                if (linkEl?.getAttribute('href')) {
-                                    localizations.push({
-                                        name: linkEl.textContent.trim(),
-                                        size: row.querySelector('td:last-child')?.textContent.trim() || '',
-                                        link: `https://www.zoneofgames.ru${linkEl.getAttribute('href')}`
-                                    });
+                                const href = linkEl?.getAttribute('href');
+                                if (linkEl && href) {
+                                    const tds = row.querySelectorAll('td');
+                                    const sizeText = tds.length > 1 ? (tds[tds.length - 1].textContent || '').trim() : '';
+                                    addLoc(href, linkEl.textContent || '', sizeText);
                                 }
                             });
                         }
-                    }
-                    const gameTitle = doc.querySelector('td.blockstyle > b > font')?.textContent.trim() || 'Выбранная игра';
-                    renderContent({ title: gameTitle, url: fullUrl, localizations });
-                    zogBlock.style.height = `${content.scrollHeight + 40}px`;
-                    updatePosition();
-                } catch (e) {
-                    content.textContent = 'Ошибка загрузки локализаций.';
-                    console.error("Ошибка получения страницы игры:", e);
-                }
-            }
 
-            function renderContent(entry) {
-                content.innerHTML = '';
-                if (!entry) {
-                    content.textContent = 'Игра не найдена в базе ZOG';
-                    return;
-                }
-                const titleLink = Object.assign(document.createElement('a'), { href: entry.url, target: '_blank', textContent: entry.title || 'Без названия' });
-                Object.assign(titleLink.style, { color: '#67c1f5', wordBreak: 'break-word', textDecoration: 'none' });
-                content.appendChild(titleLink);
-                const list = document.createElement('ul');
-                Object.assign(list.style, { paddingLeft: '15px', marginTop: '5px', marginBottom: '0' });
-                if (entry.localizations?.length > 0) {
-                    entry.localizations.forEach(loc => {
+                        if (locsMap.size === 0) {
+                            let bestEl = null;
+                            let bestLen = Infinity;
+                            doc.querySelectorAll('td.blockstyle').forEach(el => {
+                                const txt = el.textContent || '';
+                                if (txt.includes('Переводы:') && txt.length < bestLen) {
+                                    bestLen = txt.length;
+                                    bestEl = el;
+                                }
+                            });
+                            if (bestEl) {
+                                bestEl.querySelectorAll('a[href^="/games/"], a[href*="zoneofgames.ru/games/"]').forEach(a => {
+                                    const href = a.getAttribute('href') || '';
+                                    const tr = a.closest('tr');
+                                    const tds = tr ? tr.querySelectorAll('td') : null;
+                                    const sizeText = tds && tds.length > 1 ? (tds[tds.length - 1].textContent || '').trim() : '';
+                                    addLoc(href, a.textContent || '', sizeText);
+                                });
+                            }
+                        }
+
+                        if (locsMap.size === 0) {
+                            doc.querySelectorAll('a[href]').forEach(a => {
+                                const href = (a.getAttribute('href') || '').trim();
+                                if (!/\/files\/.+\.html$/i.test(href)) return;
+                                const txt = (a.textContent || '').replace(/\s+/g, ' ').trim();
+                                if (/русификатор|перевод|локализац|озвуч|субтитр|текстур|шрифт|русск/i.test(txt)) {
+                                    addLoc(href, txt, '');
+                                }
+                            });
+                        }
+
+                        let gameTitle = '';
+                        const titleBlock = doc.querySelector('td.blockstyle[align="center"], td.blockstyle[style*="text-align: center"]');
+                        if (titleBlock) {
+                            const fonts = Array.from(titleBlock.querySelectorAll('font[size]')).map(el => (el.textContent || '').trim()).filter(Boolean);
+                            if (fonts.length > 0) gameTitle = formatDisplayTitle(fonts.join(' / '));
+                        }
+                        if (!gameTitle) {
+                            const mainFont = (doc.querySelector('font[size="4"], font[size="5"], font[size="6"], td.blockstyle > b > font')?.textContent || '').trim();
+                            if (mainFont) gameTitle = formatDisplayTitle(mainFont);
+                        }
+                        if (!gameTitle) {
+                            const pageTitle = (doc.querySelector('title')?.textContent || '').replace(/\[.*?\]/g, '').split('|')[0].trim();
+                            if (pageTitle) gameTitle = formatDisplayTitle(pageTitle);
+                        }
+
+                        renderContent({
+                            title: gameTitle || 'Выбранная игра',
+                            url: fullUrl,
+                            localizations: Array.from(locsMap.values())
+                        });
+                    } catch (e) {
+                        content.textContent = 'Ошибка загрузки локализаций.';
+                        adjustHeight();
+                        console.error('Ошибка получения страницы игры ZOG:', e);
+                    }
+                };
+
+                const renderPossibleMatches = (matches) => {
+                    content.innerHTML = '';
+                    if (!matches || matches.length === 0) {
+                        renderContent(null);
+                        return;
+                    }
+                    const hdr = Object.assign(document.createElement('div'), { textContent: 'Возможные совпадения:' });
+                    Object.assign(hdr.style, { color: '#67c1f5', marginBottom: '8px' });
+                    content.appendChild(hdr);
+
+                    const list = document.createElement('ul');
+                    Object.assign(list.style, { paddingLeft: '15px', marginTop: '5px', marginBottom: '0' });
+                    matches.forEach(match => {
                         const li = document.createElement('li');
                         li.style.marginBottom = '8px';
-                        const link = Object.assign(document.createElement('a'), { href: loc.link, target: '_blank', textContent: `${loc.name} ${loc.size}` });
-                        Object.assign(link.style, { color: '#c6d4df', wordBreak: 'break-word', textDecoration: 'none' });
+                        const link = Object.assign(document.createElement('a'), {
+                            href: normalizeZogHref(match.item.path),
+                            target: '_blank',
+                            textContent: `${match.item.title} (${match.percentage}%)`
+                        });
+                        Object.assign(link.style, { color: '#c6d4df', wordBreak: 'break-word', textDecoration: 'none', cursor: 'pointer' });
+                        link.onclick = (e) => {
+                            e.preventDefault();
+                            fetchAndRenderLocalizations(match.item.path);
+                        };
                         li.appendChild(link);
                         list.appendChild(li);
                     });
-                } else {
-                    const li = Object.assign(document.createElement('li'), { textContent: 'Русификаторы отсутствуют' });
-                    li.style.color = '#999';
-                    list.appendChild(li);
-                }
-                content.appendChild(list);
-            }
+                    content.appendChild(list);
+                    adjustHeight();
+                };
 
-            function renderPossibleMatches(matches, originalGameName) {
-                content.innerHTML = '';
-                const title = Object.assign(document.createElement('div'), { textContent: 'Возможные совпадения:' });
-                Object.assign(title.style, { color: '#67c1f5', marginBottom: '10px' });
-                content.appendChild(title);
-                const list = document.createElement('ul');
-                Object.assign(list.style, { paddingLeft: '15px', marginTop: '5px', marginBottom: '0' });
-                const processedMatches = findPossibleMatches(originalGameName, matches);
-                if (processedMatches.length === 0) {
-                    renderContent(null);
-                    return;
-                }
-                processedMatches.forEach(match => {
-                    const li = document.createElement('li');
-                    li.style.marginBottom = '8px';
-                    const link = Object.assign(document.createElement('a'), { href: `https://www.zoneofgames.ru${match.item.path}`, target: '_blank', textContent: `${match.item.title} (${match.percentage}%)` });
-                    Object.assign(link.style, { color: '#c6d4df', wordBreak: 'break-word', textDecoration: 'none', cursor: 'pointer' });
-                    link.onclick = (e) => {
-                        e.preventDefault();
-                        fetchAndRenderLocalizations(match.item.path);
-                    };
-                    li.appendChild(link);
-                    list.appendChild(li);
-                });
-                content.appendChild(list);
-            }
-
-            function findPossibleMatches(gameName, data) {
-                const cleanGameName = gameName.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-zа-яё0-9 _'\-!]/gi, '').toLowerCase();
-                return data.map(item => {
-                        const cleanItemName = item.title.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-zа-яё0-9 _'\-!]/gi, '').toLowerCase();
-                        return { item, percentage: calculateSimilarity(cleanGameName, cleanItemName), startsWith: cleanItemName.startsWith(cleanGameName) };
-                    })
-                    .filter(item => item.percentage > 45 || item.startsWith)
-                    .sort((a, b) => {
-                        if (a.startsWith && !b.startsWith) return -1;
-                        if (!a.startsWith && b.startsWith) return 1;
-                        return b.percentage - a.percentage;
-                    })
-                    .slice(0, 5);
-            }
-
-            function calculateSimilarity(str1, str2) {
-                let longer = str1, shorter = str2;
-                if (str1.length < str2.length) { longer = str2; shorter = str1; }
-                if (longer.length === 0) return 100.0;
-                return Math.round(((longer.length - levenshteinDistance(longer, shorter)) / longer.length) * 100);
-            }
-
-            function levenshteinDistance(s1, s2) {
-                const costs = [];
-                for (let i = 0; i <= s1.length; i++) {
-                    let lastValue = i;
-                    for (let j = 0; j <= s2.length; j++) {
-                        if (i === 0) costs[j] = j;
-                        else if (j > 0) {
-                            let newValue = costs[j - 1];
-                            if (s1.charAt(i - 1) !== s2.charAt(j - 1)) newValue = Math.min(newValue, lastValue, costs[j]) + 1;
-                            costs[j - 1] = lastValue;
-                            lastValue = newValue;
+                const runSearch = async (forceRefresh = false) => {
+                    content.style.display = 'block';
+                    refreshBtn.style.display = 'inline-block';
+                    content.textContent = 'Запрос названия игры...';
+                    await new Promise(r => requestAnimationFrame(r));
+                    const englishName = (await getEnglishGameName(getAppId())) || getGameName();
+                    content.textContent = forceRefresh ? 'Обновление базы ZoG...' : 'Поиск на Zone of Games...';
+                    await new Promise(r => requestAnimationFrame(r));
+                    try {
+                        lastMatches = await searchGamesOnZog(englishName, forceRefresh);
+                        if (lastMatches.length === 0) {
+                            renderContent(null);
+                            return;
                         }
+                        if (lastMatches.length === 1 || lastMatches[0].percentage >= 94) {
+                            await fetchAndRenderLocalizations(lastMatches[0].item.path);
+                        } else {
+                            renderPossibleMatches(lastMatches);
+                        }
+                    } catch (error) {
+                        console.error('ZOG Search Error:', error);
+                        content.textContent = 'Ошибка поиска на ZOG.';
+                        adjustHeight();
                     }
-                    if (i > 0) costs[s2.length] = lastValue;
-                }
-                return costs[s2.length];
-            }
+                };
 
-            function getAppId() { return unsafeWindow.location.pathname.split('/')[2]; }
-            function getGameName() { return document.querySelector('.apphub_AppName')?.textContent.trim() || ''; }
+                const expandBlock = async (arrowElement) => {
+                    Object.assign(zogBlock.style, { transition: 'width 0.3s ease, height 0.3s ease', width: '300px', height: '40px' });
+                    arrowElement.style.transform = 'translateX(-50%) rotate(180deg)';
+                    await new Promise(resolve => setTimeout(resolve, 300));
+                    await runSearch(false);
+                };
+
+                const collapseBlock = (arrowElement) => {
+                    Object.assign(zogBlock.style, { transition: 'width 0.3s ease, height 0.3s ease', width: '30px', height: '30px' });
+                    arrowElement.style.transform = 'translateX(-50%) rotate(0deg)';
+                    content.style.display = 'none';
+                    refreshBtn.style.display = 'none';
+                    content.innerHTML = '';
+                    updatePosition();
+                };
+
+                const toggleBlock = async (el) => content.style.display === 'none' ? await expandBlock(el) : collapseBlock(el);
+                title.onclick = () => toggleBlock(arrow);
+                arrow.onclick = () => toggleBlock(arrow);
+                refreshBtn.onclick = (e) => {
+                    e.stopPropagation();
+                    runSearch(true);
+                };
+            };
+
+            const existingHeader = document.querySelector('#gameHeaderImageCtn');
+            if (existingHeader) {
+                mountZog(existingHeader);
+            } else if (document.body) {
+                const obs = new MutationObserver((_m, o) => {
+                    const h = document.querySelector('#gameHeaderImageCtn');
+                    if (h) {
+                        o.disconnect();
+                        mountZog(h);
+                    }
+                });
+                obs.observe(document.body, { childList: true, subtree: true });
+                setTimeout(() => obs.disconnect(), 8000);
+            }
         })();
     }
 
@@ -4794,7 +5599,7 @@ if (headerCtn) {
                     cachedFriendsDocPromise = new Promise((resolve, reject) => {
                         GM_xmlhttpRequest({
                             method: "GET",
-                            url: `https://steamcommunity.com/my/friendsthatplay/${targetAppId}`,
+                            url: `https://steamcommunity.com/my/friendsthatplay/${targetAppId}?l=russian`,
                             timeout: 15000,
                             onload: (response) => {
                                 if (response.status !== 200) {
@@ -4956,8 +5761,9 @@ if (headerCtn) {
             }
 
             const headerCtn = document.querySelector('#gameHeaderImageCtn');
-            if (headerCtn) {
+            if (headerCtn && !headerCtn.querySelector('.use-friends-stats-block')) {
                 const statsBlock = document.createElement('div');
+                statsBlock.className = 'use-friends-stats-block';
                 statsBlock.style.position = 'absolute';
                 statsBlock.style.top = '0px';
                 statsBlock.style.left = 'calc(100% + 82px)';
@@ -5011,6 +5817,7 @@ if (headerCtn) {
 
                 const toggleBlock = async () => {
                     if (content.style.display === 'none') {
+                        statsBlock.style.zIndex = '2006';
                         statsBlock.style.width = '230px';
                         statsBlock.style.height = '60px';
                         content.style.display = 'block';
@@ -5100,6 +5907,7 @@ if (headerCtn) {
                         }
                     } else {
                         content.style.display = 'none';
+                        statsBlock.style.zIndex = '1';
                         statsBlock.style.height = '30px';
                         statsBlock.style.width = '30px';
                         triangle.style.borderBottom = 'none';
@@ -5110,90 +5918,83 @@ if (headerCtn) {
                 async function loadFriendsDataForStats() {
                     try {
                         const doc = await getFriendsPageDoc(appId);
-                        const playedBlocks = [];
                         const headers = doc.querySelectorAll('.mainSectionHeader.friendListSectionHeader');
-                        const playedKeywords = ['последние 2 недели', 'in the last 2 weeks', 'когда-либо игравшие', 'previously'];
+                        const playedKeywords = ['последние 2 недели', 'последних 2 недель', 'in the last 2 weeks', 'когда-либо игравшие', 'previously'];
+                        const byProfile = new Map();
+
                         headers.forEach(header => {
-                            const headerText = header.textContent.toLowerCase();
-                            if (playedKeywords.some(keyword => headerText.includes(keyword))) {
-                                const container = header.nextElementSibling;
-                                if (container && container.matches('.profile_friends')) {
-                                    const blocks = container.querySelectorAll('.friendBlock');
-                                    playedBlocks.push(...blocks);
+                            const headerText = (header.textContent || '').trim().toLowerCase();
+                            if (!playedKeywords.some(keyword => headerText.includes(keyword))) return;
+                            const container = header.nextElementSibling;
+                            if (!container || !container.matches('.profile_friends')) return;
+
+                            container.querySelectorAll('.friendBlock').forEach(block => {
+                                const contentBlock = block.querySelector('.friendBlockContent');
+                                const linkEl = block.querySelector('a.friendBlockLinkOverlay');
+                                if (!contentBlock || !linkEl) return;
+                                const profile = linkEl.getAttribute('href') || linkEl.href || '';
+                                if (!profile || byProfile.has(profile)) return;
+
+                                const timeText = (contentBlock.querySelector('.friendSmallText')?.textContent || '').trim();
+                                let hours = 0;
+                                if (timeText) {
+                                    const timeParts = timeText.split('/');
+                                    const relevantTimePart = timeParts.length > 1 ? timeParts[1] : timeParts[0];
+                                    const hoursMatch = relevantTimePart.match(/(\d+[,.]?\d*)\s*(?:ч|hrs)\.?/i);
+                                    if (hoursMatch && hoursMatch[1]) {
+                                        hours = parseFloat(hoursMatch[1].replace(',', '.')) || 0;
+                                    }
                                 }
-                            }
+                                if (hours > 0) {
+                                    const name = (contentBlock.firstChild?.textContent || '').trim() || 'Друг';
+                                    byProfile.set(profile, { name, hours, profile });
+                                }
+                            });
                         });
-                        return playedBlocks.map(block => {
-                            const contentBlock = block.querySelector('.friendBlockContent');
-                            if (!contentBlock) return null;
-                            const timeText = contentBlock.querySelector('.friendSmallText')?.textContent.trim();
-                            let hours = 0;
-                            if (timeText) {
-                                const timeParts = timeText.split('/');
-                                const relevantTimePart = timeParts.length > 1 ? timeParts[1] : timeParts[0];
-                                const hoursMatch = relevantTimePart.match(/(\d+[,.]?\d*)\s*(?:ч|hrs)\.?/);
-                                if (hoursMatch && hoursMatch[1]) {
-                                    hours = parseFloat(hoursMatch[1].replace(',', '.')) || 0;
-                                }
-                            }
-                            return {
-                                name: contentBlock.firstChild.textContent.trim(),
-                                hours: hours,
-                                profile: block.querySelector('a.friendBlockLinkOverlay')?.href
-                            };
-                        }).filter(f => f && f.hours > 0);
+
+                        return Array.from(byProfile.values()).sort((a, b) => b.hours - a.hours);
                     } catch (error) {
                         return [];
                     }
                 }
 
                 async function loadAchievementsDataForStats() {
-                    const achievementsUrl = `https://steamcommunity.com/stats/${appId}/achievements/`;
+                    const apiUrl = `https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?gameid=${appId}`;
                     try {
                         const response = await new Promise((resolve, reject) => {
                             GM_xmlhttpRequest({
                                 method: "GET",
-                                url: achievementsUrl,
+                                url: apiUrl,
                                 onload: resolve,
                                 onerror: reject,
-                                timeout: 8000
+                                ontimeout: reject,
+                                timeout: 10000
                             });
                         });
-                        if (response.status !== 200) return {
-                            hasAchievements: false,
-                            error: 'Ошибка загрузки страницы'
-                        };
-                        const parser = new DOMParser();
-                        const doc = parser.parseFromString(response.responseText, 'text/html');
-                        if (doc.querySelector('.no_achievements_message')) return {
-                            hasAchievements: false,
-                            error: 'Достижения отсутствуют'
-                        };
-                        const percentElements = doc.querySelectorAll('.achievePercent');
-                        if (percentElements.length === 0) return {
-                            hasAchievements: false,
-                            error: 'Достижения отсутствуют'
-                        };
-                        const percents = Array.from(percentElements).map(el => parseFloat(el.textContent.trim().replace('%', '')) || 0).filter(p => p > 0);
-                        if (percents.length === 0) return {
-                            hasAchievements: false,
-                            error: 'Нет данных'
-                        };
-                        const maxPercent = Math.max(...percents);
-                        const minPercent = Math.min(...percents);
-                        const adjustment = 100 - maxPercent;
-                        const adjustedPercents = percents.map(p => p + adjustment);
-                        const averageAdjusted = adjustedPercents.reduce((sum, p) => sum + p, 0) / adjustedPercents.length;
-                        return {
-                            hasAchievements: true,
-                            platinumPercent: (minPercent + adjustment).toFixed(1),
-                            averageAdjustedPercent: averageAdjusted.toFixed(1)
-                        };
+                        if (response.status >= 200 && response.status < 400 && response.responseText) {
+                            const data = JSON.parse(response.responseText);
+                            const list = data?.achievementpercentages?.achievements;
+                            if (!Array.isArray(list) || list.length === 0) {
+                                return { hasAchievements: false, error: 'Достижения отсутствуют' };
+                            }
+                            const percents = list.map(a => Number(a.percent) || 0).filter(p => p > 0);
+                            if (percents.length === 0) {
+                                return { hasAchievements: false, error: 'Нет данных' };
+                            }
+                            const maxPercent = Math.max(...percents);
+                            const minPercent = Math.min(...percents);
+                            const adjustment = 100 - maxPercent;
+                            const adjustedPercents = percents.map(p => p + adjustment);
+                            const averageAdjusted = adjustedPercents.reduce((sum, p) => sum + p, 0) / adjustedPercents.length;
+                            return {
+                                hasAchievements: true,
+                                platinumPercent: (minPercent + adjustment).toFixed(1),
+                                averageAdjustedPercent: averageAdjusted.toFixed(1)
+                            };
+                        }
+                        return { hasAchievements: false, error: 'Достижения отсутствуют' };
                     } catch (error) {
-                        return {
-                            hasAchievements: false,
-                            error: 'Ошибка соединения'
-                        };
+                        return { hasAchievements: false, error: 'Ошибка соединения' };
                     }
                 }
 
@@ -5211,7 +6012,7 @@ if (headerCtn) {
 
             const EAORDATE_STORAGE_KEY = 'USE_EarlyAccess_ordateData';
             const EAORDATE_URL = 'https://gist.githubusercontent.com/0wn3dg0d/58a8e35f3d34014ea749a22d02f7e203/raw/eaordate.json';
-            const CACHE_DURATION = 180 * 24 * 60 * 60 * 1000; // 6 месяцев
+            const CACHE_DURATION = 180 * 24 * 60 * 60 * 1000;
 
             const getYearForm = (n) => {
                 n = Math.abs(n) % 100;
@@ -5232,38 +6033,49 @@ if (headerCtn) {
             };
 
             const parseSteamDate = (dateStr) => {
-                const numericParts = dateStr.split('.');
+                if (!dateStr) return null;
+                const clean = String(dateStr).trim();
+
+                const numericParts = clean.split('.');
                 if (numericParts.length === 3) {
                     const day = parseInt(numericParts[0], 10);
                     const month = parseInt(numericParts[1], 10) - 1;
                     const year = parseInt(numericParts[2], 10);
-                    return new Date(year, month, day);
+                    if (!isNaN(day) && !isNaN(month) && !isNaN(year)) return new Date(year, month, day);
                 }
 
                 const monthsMap = {
-                    'янв': 0,
-                    'фев': 1,
-                    'мар': 2,
-                    'апр': 3,
-                    'мая': 4,
-                    'июн': 5,
-                    'июл': 6,
-                    'авг': 7,
-                    'сен': 8,
-                    'окт': 9,
-                    'ноя': 10,
-                    'дек': 11
+                    'янв': 0, 'фев': 1, 'мар': 2, 'апр': 3, 'мая': 4, 'май': 4, 'июн': 5, 'июл': 6, 'авг': 7, 'сен': 8, 'окт': 9, 'ноя': 10, 'дек': 11,
+                    'jan': 0, 'feb': 1, 'mar': 2, 'apr': 3, 'may': 4, 'jun': 5, 'jul': 6, 'aug': 7, 'sep': 8, 'oct': 9, 'nov': 10, 'dec': 11
                 };
 
-                const cleanedStr = dateStr.replace(/\./g, '');
-                const [day, monthNameRaw, year] = cleanedStr.split(' ');
-                const monthName = monthNameRaw.substring(0, 3);
-                return new Date(parseInt(year), monthsMap[monthName], parseInt(day));
+                const cleanedStr = clean.replace(/[.,]/g, ' ').replace(/\s+/g, ' ').trim();
+                const parts = cleanedStr.split(' ');
+                if (parts.length >= 3) {
+                    if (/^\d+$/.test(parts[0])) {
+                        const day = parseInt(parts[0], 10);
+                        const monthKey = parts[1].substring(0, 3).toLowerCase();
+                        const year = parseInt(parts[2], 10);
+                        if (monthKey in monthsMap && !isNaN(day) && !isNaN(year)) {
+                            return new Date(year, monthsMap[monthKey], day);
+                        }
+                    } else if (/^\d+$/.test(parts[1])) {
+                        const monthKey = parts[0].substring(0, 3).toLowerCase();
+                        const day = parseInt(parts[1], 10);
+                        const year = parseInt(parts[2], 10);
+                        if (monthKey in monthsMap && !isNaN(day) && !isNaN(year)) {
+                            return new Date(year, monthsMap[monthKey], day);
+                        }
+                    }
+                }
+
+                const fallback = new Date(clean);
+                return isNaN(fallback.getTime()) ? null : fallback;
             };
 
             const fetchOrdateData = async () => {
                 const cachedData = GM_getValue(EAORDATE_STORAGE_KEY, null);
-                if (cachedData && Date.now() - cachedData.timestamp < CACHE_DURATION) {
+                if (cachedData && Array.isArray(cachedData.data) && Date.now() - cachedData.timestamp < CACHE_DURATION) {
                     return cachedData.data;
                 }
 
@@ -5271,31 +6083,34 @@ if (headerCtn) {
                     GM_xmlhttpRequest({
                         method: 'GET',
                         url: EAORDATE_URL,
+                        timeout: 12000,
                         onload: function(response) {
                             try {
                                 const data = JSON.parse(response.responseText);
-                                GM_setValue(EAORDATE_STORAGE_KEY, {
-                                    timestamp: Date.now(),
-                                    data: data
-                                });
-                                resolve(data);
+                                if (Array.isArray(data)) {
+                                    GM_setValue(EAORDATE_STORAGE_KEY, { timestamp: Date.now(), data });
+                                    resolve(data);
+                                    return;
+                                }
                             } catch (e) {
                                 console.error('Error parsing EAOrdate data:', e);
-                                resolve(cachedData?.data || []);
                             }
+                            resolve(cachedData?.data || []);
                         },
-                        onerror: () => resolve(cachedData?.data || [])
+                        onerror: () => resolve(cachedData?.data || []),
+                        ontimeout: () => resolve(cachedData?.data || [])
                     });
                 });
             };
 
             const getAppId = () => {
                 const match = unsafeWindow.location.pathname.match(/\/app\/(\d+)/);
-                return match ? parseInt(match[1]) : null;
+                return match ? parseInt(match[1], 10) : null;
             };
 
             const createInfoBox = (duration, isReleased) => {
                 const infoBox = document.createElement('div');
+                infoBox.className = 'use-early-access-badge';
                 Object.assign(infoBox.style, {
                     position: 'absolute',
                     top: '-46px',
@@ -5313,14 +6128,9 @@ if (headerCtn) {
                     whiteSpace: 'nowrap'
                 });
 
-                let message;
-                if (isReleased) {
-                    message = duration ?
-                        `Вышла спустя ${duration} раннего доступа` :
-                        'Игра вышла из раннего доступа (срок неизвестен)';
-                } else {
-                    message = `В раннем доступе уже ${duration}`;
-                }
+                const message = isReleased
+                    ? (duration ? `Вышла спустя ${duration} раннего доступа` : 'Игра вышла из раннего доступа (срок неизвестен)')
+                    : `В раннем доступе уже ${duration || 'менее месяца'}`;
 
                 infoBox.innerHTML = `
                 <div style="display: flex; align-items: center; gap: 8px;">
@@ -5336,8 +6146,8 @@ if (headerCtn) {
             const calculateDuration = (startDate, endDate) => {
                 let diffMonths = (endDate.getFullYear() - startDate.getFullYear()) * 12 +
                     (endDate.getMonth() - startDate.getMonth());
-
                 if (endDate.getDate() < startDate.getDate()) diffMonths--;
+                if (diffMonths < 0) diffMonths = 0;
 
                 const years = Math.floor(diffMonths / 12);
                 const months = diffMonths % 12;
@@ -5349,77 +6159,69 @@ if (headerCtn) {
                 return parts.length > 0 ? parts.join(' и ') : 'менее месяца';
             };
 
-            const main = async () => {
+            let executed = false;
+
+            const run = async () => {
                 const detailsBlock = document.querySelector('#genresAndManufacturer');
-                const isStillEarlyAccess = !!document.querySelector('#earlyAccessHeader');
-                if (!detailsBlock) return;
+                const headerCtn = document.querySelector('.game_header_image_ctn');
+                if (!detailsBlock || !headerCtn) return false;
+                if (executed || headerCtn.querySelector('.use-early-access-badge')) return true;
+                executed = true;
 
-                const parseDates = () => {
-                    const fullText = detailsBlock.textContent;
-                    const dates = {
-                        earlyDate: null,
-                        releaseDate: null
-                    };
+                headerCtn.style.position = 'relative';
+                const isStillEarlyAccess = Boolean(document.querySelector('#earlyAccessHeader'));
+                const fullText = detailsBlock.textContent || '';
 
-                    const earlyMatch = fullText.match(/Дата выпуска в раннем доступе:\s*(\d+\s\S+\s\d{4})/);
-                    const releaseMatch = fullText.match(/Дата выхода:\s*(\d+\s\S+\s\d{4})/);
+                const earlyMatch = fullText.match(/Дата выпуска в раннем доступе:\s*(\d+\s+\S+\s+\d{4})/i);
+                const releaseMatch = fullText.match(/Дата выхода:\s*(\d+\s+\S+\s+\d{4})/i);
 
-                    if (isStillEarlyAccess && !earlyMatch && releaseMatch) {
-                        dates.earlyDate = releaseMatch[1];
-                    } else {
-                        if (earlyMatch) dates.earlyDate = earlyMatch[1];
-                        if (releaseMatch) dates.releaseDate = releaseMatch[1];
-                    }
-                    return dates;
-                };
+                let earlyDateStr = null;
+                let releaseDateStr = null;
+                if (isStillEarlyAccess && !earlyMatch && releaseMatch) {
+                    earlyDateStr = releaseMatch[1];
+                } else {
+                    if (earlyMatch) earlyDateStr = earlyMatch[1];
+                    if (releaseMatch) releaseDateStr = releaseMatch[1];
+                }
 
-                const {
-                    earlyDate: earlyDateStr,
-                    releaseDate: releaseDateStr
-                } = parseDates();
                 const appid = getAppId();
-
                 if (!earlyDateStr && appid) {
                     const ordateData = await fetchOrdateData();
-                    const gameData = ordateData.find(item => item.appid === appid);
-
+                    const gameData = ordateData.find(item => Number(item.appid) === appid);
                     if (gameData) {
-                        try {
-                            const ordate = parseSteamDate(gameData.ordate);
-                            const releaseDate = releaseDateStr ? parseSteamDate(releaseDateStr) : new Date();
-
-                            if (ordate >= releaseDate) throw new Error('Invalid date order');
-
-                            const duration = calculateDuration(ordate, releaseDate);
-                            const infoBox = createInfoBox(duration, true);
-                            document.querySelector('.game_header_image_ctn')?.appendChild(infoBox);
-                        } catch (e) {
-                            const infoBox = createInfoBox(null, true);
-                            document.querySelector('.game_header_image_ctn')?.appendChild(infoBox);
+                        const ordate = parseSteamDate(gameData.ordate);
+                        const releaseDate = releaseDateStr ? parseSteamDate(releaseDateStr) : new Date();
+                        if (ordate && releaseDate && ordate < releaseDate) {
+                            headerCtn.appendChild(createInfoBox(calculateDuration(ordate, releaseDate), true));
+                        } else {
+                            headerCtn.appendChild(createInfoBox(null, true));
                         }
                     }
-                    return;
+                    return true;
                 }
 
-                const earlyDate = earlyDateStr ? parseSteamDate(earlyDateStr) :
-                    isStillEarlyAccess ? parseSteamDate(releaseDateStr) : null;
-                const releaseDate = releaseDateStr ? parseSteamDate(releaseDateStr) : null;
-
-                if (!earlyDate) return;
+                const earlyDate = parseSteamDate(earlyDateStr);
+                const releaseDate = parseSteamDate(releaseDateStr);
+                if (!earlyDate) return true;
 
                 const endDate = isStillEarlyAccess ? new Date() : releaseDate;
-                if (!endDate) return;
+                if (!endDate) return true;
 
-                try {
-                    const duration = calculateDuration(earlyDate, endDate);
-                    const infoBox = createInfoBox(duration, !isStillEarlyAccess);
-                    document.querySelector('.game_header_image_ctn')?.appendChild(infoBox);
-                } catch (e) {
-                    console.error('Early access date calculation error:', e);
-                }
+                headerCtn.appendChild(createInfoBox(calculateDuration(earlyDate, endDate), !isStillEarlyAccess));
+                return true;
             };
 
-            main();
+            run().then((done) => {
+                if (done || !document.body) return;
+                const obs = new MutationObserver(async (_m, o) => {
+                    if (await run()) o.disconnect();
+                });
+                obs.observe(document.body, { childList: true, subtree: true });
+                setTimeout(() => {
+                    obs.disconnect();
+                    run();
+                }, 8000);
+            });
         })();
     }
 
@@ -5563,7 +6365,7 @@ if (headerCtn) {
             function formatSteamPrice(priceInCents, currencyCode) {
                 const defaultRules = { strSymbol: "", bSuffixSymbol: false, bSpaceForSymbol: false, bWholeUnitsOnly: false, strDecimalSymbol: ".", strThousandsSeparator: "," };
                 const rules = { ...defaultRules, ...(SteamCurrencyRules[currencyCode] || {}) };
-                let price = priceInCents;
+                let price = Math.round(priceInCents);
                 const isNegative = price < 0;
                 if (isNegative) price = -price;
                 const dropDecimals = rules.bWholeUnitsOnly && (price % 100 === 0);
@@ -5586,7 +6388,20 @@ if (headerCtn) {
                 return rules.bSuffixSymbol ? `${minus}${formattedNumber}${space}${rules.strSymbol}` : `${minus}${rules.strSymbol}${space}${formattedNumber}`;
             }
 
+            const RPA_MATRIX_CACHE_KEY = 'use_rpa_pricing_matrix_v1';
+            const RPA_MATRIX_TTL = 24 * 60 * 60 * 1000;
+            const RPA_RATES_CACHE_KEY = 'use_rpa_usd_rates_v1';
+            const RPA_RATES_TTL = 6 * 60 * 60 * 1000;
+            let rpa_memoryUsdRates = null;
+
             async function rpa_fetchExchangeRates(signal) {
+                if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError');
+                if (rpa_memoryUsdRates) return rpa_memoryUsdRates;
+                const cached = GM_getValue(RPA_RATES_CACHE_KEY, null);
+                if (cached?.rates && Date.now() - cached.timestamp < RPA_RATES_TTL) {
+                    rpa_memoryUsdRates = cached.rates;
+                    return cached.rates;
+                }
                 return new Promise((resolve, reject) => {
                     const xhr = GM_xmlhttpRequest({
                         method: "GET",
@@ -5596,12 +6411,19 @@ if (headerCtn) {
                             if (resp.status >= 200 && resp.status < 400) {
                                 try {
                                     const json = JSON.parse(resp.responseText);
-                                    resolve(json.usd);
-                                } catch (e) { reject(e); }
-                            } else reject(new Error("API Error"));
+                                    if (json?.usd && typeof json.usd === 'object') {
+                                        rpa_memoryUsdRates = json.usd;
+                                        GM_setValue(RPA_RATES_CACHE_KEY, { timestamp: Date.now(), rates: json.usd });
+                                        resolve(json.usd);
+                                        return;
+                                    }
+                                } catch (e) {}
+                            }
+                            if (cached?.rates) resolve(cached.rates);
+                            else reject(new Error("API Error"));
                         },
-                        onerror: (err) => reject(err),
-                        ontimeout: () => reject(new Error("Timeout"))
+                        onerror: (err) => cached?.rates ? resolve(cached.rates) : reject(err),
+                        ontimeout: () => cached?.rates ? resolve(cached.rates) : reject(new Error("Timeout"))
                     });
                     if (signal) signal.addEventListener('abort', () => { xhr.abort(); reject(new DOMException('AbortError', 'AbortError')); });
                 });
@@ -5610,7 +6432,13 @@ if (headerCtn) {
             let rpa_steamPricingMatrix = null;
 
             async function rpa_fetchSteamPricingMatrix(signal) {
+                if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError');
                 if (rpa_steamPricingMatrix) return rpa_steamPricingMatrix;
+                const cached = GM_getValue(RPA_MATRIX_CACHE_KEY, null);
+                if (cached?.data && Array.isArray(cached.data) && cached.data.length > 0 && Date.now() - cached.timestamp < RPA_MATRIX_TTL) {
+                    rpa_steamPricingMatrix = cached.data;
+                    return cached.data;
+                }
                 return new Promise((resolve, reject) => {
                     const xhr = GM_xmlhttpRequest({
                         method: "GET",
@@ -5618,9 +6446,9 @@ if (headerCtn) {
                         timeout: 15000,
                         onload: function(response) {
                             try {
-                                const html = response.responseText;
+                                const html = response.responseText || '';
                                 let searchStr = html;
-                                for(let i = 0; i < 3; i++) {
+                                for (let i = 0; i < 3; i++) {
                                     searchStr = searchStr.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
                                 }
 
@@ -5648,8 +6476,9 @@ if (headerCtn) {
                                         const jsonArrayStr = searchStr.substring(arrayStart, endIdx + 1);
                                         try {
                                             const arr = JSON.parse(jsonArrayStr);
-                                            if (arr.length > 0 && arr[0].usd_price !== undefined && arr[0].convert_method !== undefined) {
+                                            if (Array.isArray(arr) && arr.length > 0 && arr[0].usd_price !== undefined && arr[0].convert_method !== undefined) {
                                                 rpa_steamPricingMatrix = arr;
+                                                GM_setValue(RPA_MATRIX_CACHE_KEY, { timestamp: Date.now(), data: arr });
                                                 found = true;
                                                 break;
                                             }
@@ -5660,15 +6489,23 @@ if (headerCtn) {
 
                                 if (found) {
                                     resolve(rpa_steamPricingMatrix);
+                                } else if (cached?.data?.length) {
+                                    rpa_steamPricingMatrix = cached.data;
+                                    resolve(rpa_steamPricingMatrix);
                                 } else {
                                     reject(new Error("Не удалось извлечь данные: нужный массив не найден в коде Steam."));
                                 }
                             } catch (e) {
-                                reject(new Error("Ошибка парсера: " + e.message));
+                                if (cached?.data?.length) {
+                                    rpa_steamPricingMatrix = cached.data;
+                                    resolve(rpa_steamPricingMatrix);
+                                } else {
+                                    reject(new Error("Ошибка парсера: " + e.message));
+                                }
                             }
                         },
-                        onerror: () => reject(new Error("Сетевая ошибка (матрица Steam)")),
-                        ontimeout: () => reject(new Error("Таймаут (матрица Steam)"))
+                        onerror: () => cached?.data?.length ? resolve(cached.data) : reject(new Error("Сетевая ошибка (матрица Steam)")),
+                        ontimeout: () => cached?.data?.length ? resolve(cached.data) : reject(new Error("Таймаут (матрица Steam)"))
                     });
                     if (signal) signal.addEventListener('abort', () => { xhr.abort(); reject(new DOMException('Request aborted', 'AbortError')); });
                 });
@@ -5951,6 +6788,11 @@ if (headerCtn) {
                     .rpaTable tr.highlight-base td { background-color: rgba(103, 193, 245, 0.15) !important; font-weight: bold; }
                 `;
                 document.head.appendChild(style);
+                window.addEventListener('keydown', (e) => {
+                    if (e.key === 'Escape' && rpa_modal && rpa_modal.style.display !== 'none') {
+                        rpa_closeModal();
+                    }
+                });
                 rpa_updateLanguage();
             }
 
@@ -5990,7 +6832,7 @@ if (headerCtn) {
                     return;
                 }
 
-                const gameTitleElement = document.querySelector('#appHubAppName');
+                const gameTitleElement = document.querySelector('#appHubAppName, .apphub_AppName');
                 rpa_currentGameName = gameTitleElement ? gameTitleElement.textContent.trim() : `App #${rpa_currentAppId}`;
                 const gameNameDisplay = document.getElementById('rpaGameNameDisplay');
                 if (gameNameDisplay) gameNameDisplay.textContent = rpa_currentGameName;
@@ -6063,6 +6905,11 @@ if (headerCtn) {
                 }
 
                 const baseUsdCents = rpa_getPriceInCents(usData.best_purchase_option);
+                if (baseUsdCents === null) {
+                    rpa_updateModalStatus(isUSD ? 'Cannot determine US price.' : 'Не удалось определить цену в США.', false);
+                    rpa_updateProgressBar(0);
+                    return;
+                }
                 const gameUsdPriceNum = baseUsdCents / 100;
 
                 let baseRegionData = usData;
@@ -6122,6 +6969,7 @@ if (headerCtn) {
                 try {
                     usdRates = await rpa_fetchExchangeRates(signal);
                 } catch(e) {
+                    if (e?.name === 'AbortError') return;
                     console.warn("[RPA] Ошибка курсов валют, расчеты конвертации могут быть неточными.");
                 }
 
@@ -6217,7 +7065,7 @@ if (headerCtn) {
                 rpa_updateProgressBar(98);
 
                 if (rawTableData.length > 0) {
-                    rawTableData.sort((a, b) => (a.actualBase || 0) - (b.actualBase || 0));
+                    rawTableData.sort((a, b) => (a.actualBase ?? Number.MAX_VALUE) - (b.actualBase ?? Number.MAX_VALUE));
 
                     const baseRowIndex = rawTableData.findIndex(r => r.cc === baseCc);
                     const gameBasePriceBase = baseRowIndex !== -1 ? rawTableData[baseRowIndex].actualBase : null;
@@ -6234,6 +7082,7 @@ if (headerCtn) {
                     }
 
                     rpa_lastTableData = { data: rawTableData, gameBasePriceBase, isUSD, baseCc, baseIso };
+                    rpa_currentSort = { col: 'actualBase', asc: true };
                     rpa_renderTable();
                 } else {
                     resultsDiv.innerHTML = `<p style="text-align:center; margin-top:20px; color: #8f98a0;">${isUSD ? 'Data unavailable.' : 'Не удалось получить цены.'}</p>`;
@@ -6347,14 +7196,27 @@ if (headerCtn) {
             }
 
             function rpa_init() {
-                const initLoad = () => {
+                const tryMount = () => {
                     if (document.querySelector('.game_area_purchase_game_wrapper')) {
                         rpa_addPriorButton();
                         rpa_createModal();
-                    } else setTimeout(initLoad, 500);
+                        return true;
+                    }
+                    return false;
                 };
-                if (document.readyState === 'complete' || document.readyState === 'interactive') initLoad();
-                else window.addEventListener('DOMContentLoaded', initLoad);
+                const start = () => {
+                    if (tryMount() || !document.body) return;
+                    const obs = new MutationObserver((_m, o) => {
+                        if (tryMount()) o.disconnect();
+                    });
+                    obs.observe(document.body, { childList: true, subtree: true });
+                    setTimeout(() => {
+                        obs.disconnect();
+                        tryMount();
+                    }, 10000);
+                };
+                if (document.readyState === 'complete' || document.readyState === 'interactive') start();
+                else window.addEventListener('DOMContentLoaded', start);
             }
             rpa_init();
         })();
@@ -6379,19 +7241,28 @@ if (headerCtn) {
                 let subIds = [];
                 const subIdInput = block.querySelector('input[name="subid"]');
 
-                if (subIdInput) {
-                    subIds.push(parseInt(subIdInput.value));
+                if (subIdInput && subIdInput.value) {
+                    const parsed = parseInt(subIdInput.value, 10);
+                    if (parsed > 0) subIds.push(parsed);
                 } else {
-                    const bundleWrapper = block.closest('.dynamic_bundle_description');
+                    const cartLink = block.querySelector('a[href*="addToCart("]');
+                    const cartMatch = cartLink?.getAttribute('href')?.match(/addToCart\(\s*(\d+)\s*\)/);
+                    if (cartMatch) {
+                        const parsed = parseInt(cartMatch[1], 10);
+                        if (parsed > 0) subIds.push(parsed);
+                    } else {
+                        const bundleWrapper = block.closest('.dynamic_bundle_description');
                     if (bundleWrapper && bundleWrapper.dataset.dsBundleData) {
                         try {
                             const data = JSON.parse(bundleWrapper.dataset.dsBundleData);
                             if (data.m_rgItems) {
                                 data.m_rgItems.forEach(item => {
-                                    if (item.m_nPackageID) subIds.push(item.m_nPackageID);
+                                    const pid = parseInt(item.m_nPackageID, 10);
+                                    if (pid > 0) subIds.push(pid);
                                 });
                             }
                         } catch (e) {}
+                        }
                     }
                 }
 
@@ -6421,7 +7292,7 @@ if (headerCtn) {
                 const storeItems = apiData.response?.store_items || [];
 
                 const restrictedPackageIds = storeItems
-                    .filter(item => item.success === 15 || item.visible === false || item.unvailable_for_country_restriction === true)
+                    .filter(item => item.success === 15 || item.visible === false || item.unvailable_for_country_restriction === true || item.unavailable_for_country_restriction === true)
                     .map(item => item.id);
 
                 const idsToFetch = restrictedPackageIds.filter(id => !window.usePicsCache[id]);
@@ -6441,11 +7312,12 @@ if (headerCtn) {
                 for (const subId of restrictedPackageIds) {
                     const picsData = window.usePicsCache[subId];
 
-                    if (picsData && picsData.extended) {
-                        const extended = picsData.extended;
+                    const extKey = picsData && typeof picsData === 'object' ? Object.keys(picsData).find(k => k.toLowerCase() === 'extended') : null;
+                    const extended = extKey ? picsData[extKey] : null;
+                    if (extended && typeof extended === 'object') {
                         const restrictedKey = Object.keys(extended).find(k => k.toLowerCase() === 'purchaserestrictedcountries');
-                        const restrictedCountriesStr = restrictedKey ? extended[restrictedKey] : '';
-                        const restrictedList = restrictedCountriesStr.split(' ').filter(c => c.trim() !== '');
+                        const restrictedCountriesStr = restrictedKey ? String(extended[restrictedKey] || '') : '';
+                        const restrictedList = restrictedCountriesStr.split(/\s+/).map(c => c.trim()).filter(Boolean);
 
                         if (restrictedList.length > 0) {
                             const blocksToUpdate = blockMapping[subId] || [];
@@ -6478,6 +7350,7 @@ if (headerCtn) {
                                 } else {
                                     warningSpan.textContent = `🚫 Строгие ограничения: ${restrictedList.length} стран(ы)`;
                                     warningSpan.setAttribute('data-tooltip-text', restrictedList.join(', '));
+                                    warningSpan.title = restrictedList.join(', ');
                                 }
 
                                 warning.appendChild(warningSpan);
@@ -6553,6 +7426,22 @@ if (headerCtn) {
                 pauseInterval: null
             };
 
+            function escapeHtmlCatalog(s) {
+                return String(s ?? '')
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;')
+                    .replace(/'/g, '&#39;');
+            }
+
+            function resolveCatalogSessionId() {
+                const fromGlobal = typeof unsafeWindow !== 'undefined' ? unsafeWindow.g_sessionID : window.g_sessionID;
+                if (typeof fromGlobal === 'string' && fromGlobal.length > 0) return fromGlobal;
+                const m = document.cookie.match(/(?:^|;\s*)sessionid=([^;]+)/);
+                return m ? decodeURIComponent(m[1]) : '';
+            }
+
             async function loadSteamTags() {
                 const cached = GM_getValue(STEAM_TAGS_CACHE_KEY, {
                     data: null,
@@ -6564,6 +7453,34 @@ if (headerCtn) {
                 if (cached.data && (now - cached.timestamp) < CACHE_DURATION) {
                     return cached.data;
                 }
+
+                try {
+                    const jsonResp = await new Promise((resolve, reject) => {
+                        GM_xmlhttpRequest({
+                            method: "GET",
+                            url: "https://store.steampowered.com/tagdata/populartags/russian",
+                            timeout: 10000,
+                            onload: resolve,
+                            onerror: reject,
+                            ontimeout: reject
+                        });
+                    });
+                    if (jsonResp.status === 200 && jsonResp.responseText) {
+                        const arr = JSON.parse(jsonResp.responseText);
+                        if (Array.isArray(arr)) {
+                            const tags = {};
+                            for (const entry of arr) {
+                                const id = Number(entry?.tagid);
+                                const name = String(entry?.name || '').trim();
+                                if (!isNaN(id) && id > 0 && name) tags[String(id)] = name;
+                            }
+                            if (Object.keys(tags).length > 0) {
+                                GM_setValue(STEAM_TAGS_CACHE_KEY, { data: tags, timestamp: now });
+                                return tags;
+                            }
+                        }
+                    }
+                } catch (e) {}
 
                 try {
                     const response = await new Promise((resolve, reject) => {
@@ -6635,14 +7552,12 @@ if (headerCtn) {
                 return [];
             }
 
-            function fetchGameData(appIds) {
-                const idsArray = Array.from(appIds);
-                if (idsArray.length === 0) return;
-
-                idsArray.forEach(id => pendingAppIds.add(String(id)));
+            function fetchGameDataChunk(idsChunk) {
+                if (idsChunk.length === 0) return Promise.resolve();
+                idsChunk.forEach(id => pendingAppIds.add(String(id)));
 
                 const inputJson = {
-                    ids: idsArray.map(appid => ({ appid })),
+                    ids: idsChunk.map(appid => ({ appid })),
                     context: {
                         language: "russian",
                         country_code: "US",
@@ -6651,62 +7566,54 @@ if (headerCtn) {
                     data_request: {
                         include_assets: true,
                         include_release: true,
-                        include_platforms: true,
-                        include_all_purchase_options: true,
-                        include_screenshots: true,
-                        include_trailers: true,
-                        include_ratings: true,
-                        include_tag_count: true,
                         include_reviews: true,
                         include_basic_info: true,
                         include_supported_languages: true,
                         include_included_items: true,
-                        included_item_data_request: {
-                            include_assets: true,
-                            include_release: true,
-                            include_platforms: true,
-                            include_all_purchase_options: true,
-                            include_screenshots: true,
-                            include_trailers: true,
-                            include_ratings: true,
-                            include_tag_count: true,
-                            include_reviews: true,
-                            include_basic_info: true,
-                            include_supported_languages: true,
-                            include_included_items: true,
-                            include_assets_without_overrides: true,
-                            apply_user_filters: false,
-                            include_links: true
-                        },
-                        include_assets_without_overrides: true,
-                        apply_user_filters: false,
-                        include_links: true
+                        include_tag_count: 20
                     }
                 };
 
-                GM_xmlhttpRequest({
-                    method: "GET",
-                    url: `${ALEXANDER_API_URL}?input_json=${encodeURIComponent(JSON.stringify(inputJson))}`,
-                    onload: function(response) {
-                        idsArray.forEach(id => pendingAppIds.delete(String(id)));
-                        if (response.status !== 200) return;
-                        try {
-                            const data = JSON.parse(response.responseText);
-                            processGameData(data);
-                        } catch (e) {
-                            console.error('[U.S.E. Catalog] Ошибка разбора ответа API:', e);
+                return new Promise((resolve) => {
+                    GM_xmlhttpRequest({
+                        method: "GET",
+                        url: `${ALEXANDER_API_URL}?input_json=${encodeURIComponent(JSON.stringify(inputJson))}`,
+                        timeout: 15000,
+                        onload: function(response) {
+                            idsChunk.forEach(id => pendingAppIds.delete(String(id)));
+                            if (response.status === 200 && response.responseText) {
+                                try {
+                                    const data = JSON.parse(response.responseText);
+                                    processGameData(data);
+                                } catch (e) {
+                                    console.error('[U.S.E. Catalog] Ошибка разбора ответа API:', e);
+                                }
+                            }
+                            resolve();
+                        },
+                        onerror: function() {
+                            idsChunk.forEach(id => pendingAppIds.delete(String(id)));
+                            resolve();
+                        },
+                        ontimeout: function() {
+                            idsChunk.forEach(id => pendingAppIds.delete(String(id)));
+                            resolve();
                         }
-                    },
-                    onerror: function() {
-                        idsArray.forEach(id => pendingAppIds.delete(String(id)));
-                    },
-                    ontimeout: function() {
-                        idsArray.forEach(id => pendingAppIds.delete(String(id)));
-                    }
+                    });
                 });
             }
 
-            function hydrateGameElement(gameElement, gameData, ownedApps, dlcFilterActive) {
+            async function fetchGameData(appIds) {
+                const idsArray = Array.from(appIds);
+                for (let i = 0; i < idsArray.length; i += 50) {
+                    await fetchGameDataChunk(idsArray.slice(i, i + 50));
+                    if (i + 50 < idsArray.length) {
+                        await new Promise(r => setTimeout(r, 150));
+                    }
+                }
+            }
+
+            function hydrateGameElement(gameElement, gameData, ownedApps) {
                 if (!gameElement || !gameData) return;
 
                 gameElement.dataset.gameInfo = JSON.stringify(gameData);
@@ -6716,50 +7623,56 @@ if (headerCtn) {
                 }
 
                 applyRussianLanguageFilter(gameElement);
-
-                if (dlcFilterActive) {
-                    applyDlcFilter(gameElement, true);
-                }
             }
 
             async function processGameData(data) {
                 const ownedApps = await fetchOwnedApps();
                 const items = data?.response?.store_items || [];
-                const dlcFilterActive = document.querySelector('[data-param="your_dlc"] .tab_filter_control')?.classList.contains('checked');
 
                 items.forEach(item => {
-                    const appId = item.id;
+                    const appId = Number(item.id);
+                    if (!appId) return;
                     const appIdStr = String(appId);
 
+                    const revCount = Number(item.reviews?.summary_filtered?.review_count) || 0;
+                    const revPct = Number(item.reviews?.summary_filtered?.percent_positive) || 0;
+
                     orb_State.collectedApps.set(appId, {
-                        reviews: item.reviews?.summary_filtered?.review_count || 0,
-                        rating: item.reviews?.summary_filtered?.percent_positive || 0,
+                        reviews: revCount,
+                        rating: revPct,
                         fetched: true
                     });
 
+                    const steamRelTs = Number(item.release?.steam_release_date || 0);
+                    const origRelTs = Number(item.release?.original_release_date || 0);
+                    const origSteamTs = Number(item.release?.original_steam_release_date || 0);
+                    const fromEaTs = Number(item.release?.release_from_early_access_date || 0);
+                    const origTs = origRelTs > 0 && origSteamTs > 0 ? Math.min(origRelTs, origSteamTs) : origSteamTs || origRelTs;
+                    const isFormerEa = fromEaTs > 0 || (origTs > 0 && steamRelTs > 0 && steamRelTs - origTs >= 30 * 86400);
+
                     const gameData = {
-                        is_early_access: item.is_early_access,
-                        has_original_release_date: !!(item.release?.original_release_date || item.release?.original_steam_release_date),
-                        review_count: item.reviews?.summary_filtered?.review_count,
-                        percent_positive: item.reviews?.summary_filtered?.percent_positive,
-                        short_description: item.basic_info?.short_description,
-                        publishers: item.basic_info?.publishers?.map(p => p.name).join(", "),
-                        developers: item.basic_info?.developers?.map(d => d.name).join(", "),
-                        franchises: item.basic_info?.franchises?.map(f => f.name).join(", "),
-                        tagids: item.tagids || [],
+                        is_early_access: Boolean(item.is_early_access || item.release?.is_early_access),
+                        has_original_release_date: isFormerEa,
+                        review_count: revCount,
+                        percent_positive: revPct,
+                        short_description: useUnescapeHtml(item.basic_info?.short_description || '') || undefined,
+                        publishers: item.basic_info?.publishers?.map(p => useUnescapeHtml(p.name)).filter(Boolean).join(", "),
+                        developers: item.basic_info?.developers?.map(d => useUnescapeHtml(d.name)).filter(Boolean).join(", "),
+                        franchises: item.basic_info?.franchises?.map(f => useUnescapeHtml(f.name)).filter(Boolean).join(", "),
+                        tagids: Array.isArray(item.tagids) ? item.tagids : [],
                         language_support_russian: item.supported_languages?.find(lang => lang.elanguage === 8),
                         language_support_english: item.supported_languages?.find(lang => lang.elanguage === 0),
                         type: item.type,
-                        parent_appid: item.related_items?.parent_appid,
-                        has_demo: !!(item.related_items?.demo_appid || item.related_items?.demos || item.related_items?.standalone_demos || item.related_items?.standalone_demo_appid),
-                        has_playtest: !!(item.related_items?.playtests)
+                        parent_appid: item.related_items?.parent_appid ? Number(item.related_items.parent_appid) : undefined,
+                        has_demo: useHasNonEmpty(item.related_items?.demo_appid) || useHasNonEmpty(item.related_items?.demos) || useHasNonEmpty(item.related_items?.standalone_demos) || useHasNonEmpty(item.related_items?.standalone_demo_appid),
+                        has_playtest: useHasNonEmpty(item.related_items?.playtests)
                     };
 
                     fetchedGameDataCache.set(appIdStr, gameData);
 
                     const gameElement = document.querySelector(`a.search_result_row[data-ds-appid="${appIdStr}"]`);
                     if (gameElement) {
-                        hydrateGameElement(gameElement, gameData, ownedApps, dlcFilterActive);
+                        hydrateGameElement(gameElement, gameData, ownedApps);
                     }
                 });
 
@@ -6773,19 +7686,19 @@ if (headerCtn) {
                 let hydratedFromCacheCount = 0;
 
                 const ownedApps = await fetchOwnedApps();
-                const dlcFilterActive = document.querySelector('[data-param="your_dlc"] .tab_filter_control')?.classList.contains('checked');
 
                 visibleElements.forEach(element => {
                     const appIdStr = element.dataset.dsAppid;
-                    if (!appIdStr) return;
+                    if (!appIdStr || appIdStr.includes(',')) return;
 
                     if (fetchedGameDataCache.has(appIdStr)) {
                         if (!element.dataset.gameInfo) {
-                            hydrateGameElement(element, fetchedGameDataCache.get(appIdStr), ownedApps, dlcFilterActive);
+                            hydrateGameElement(element, fetchedGameDataCache.get(appIdStr), ownedApps);
                             hydratedFromCacheCount++;
                         }
                     } else if (!pendingAppIds.has(appIdStr)) {
-                        newAppIds.add(parseInt(appIdStr, 10));
+                        const parsed = parseInt(appIdStr, 10);
+                        if (parsed > 0) newAppIds.add(parsed);
                     }
                 });
 
@@ -7005,7 +7918,7 @@ if (headerCtn) {
                     row.draggable = true;
                     row.dataset.tagid = tagId;
                     row.innerHTML = `
-                        <span>${tagName}</span>
+                        <span>${escapeHtmlCatalog(tagName)}</span>
                         <input type="number" class="tag-position-input" value="${position}" min="1" max="20" data-tagid="${tagId}">
                         <button class="btn-remove-tag" data-tagid="${tagId}">X</button>
                     `;
@@ -7022,7 +7935,7 @@ if (headerCtn) {
                     row.draggable = true;
                     row.dataset.tagid = tagId;
                     row.innerHTML = `
-                        <span>${tagName}</span>
+                        <span>${escapeHtmlCatalog(tagName)}</span>
                         <button class="btn-remove-tag" data-tagid="${tagId}">X</button>
                     `;
                     hiddenContainer.appendChild(row);
@@ -7065,28 +7978,28 @@ if (headerCtn) {
                 const earlyAccessClass = data.is_early_access ? 'catalog-early-access-yes' : 'catalog-early-access-no';
                 const tags = (data.tagids || []).slice(0, 5).map(tagId => allTags[tagId] || `Тег #${tagId}`);
                 const tagsHtml = tags.map(tag =>
-                    `<div class="custom-tag">${tag}</div>`
+                    `<div class="custom-tag">${escapeHtmlCatalog(tag)}</div>`
                 ).join('');
 
                 tooltipContent.innerHTML = `
-                    <div style="margin-bottom: 0px;"><strong>Издатели:</strong> <span class="${!data.publishers ? 'catalog-no-reviews' : ''}">${data.publishers || "Нет данных"}</span></div>
-                    <div style="margin-bottom: 0px;"><strong>Разработчики:</strong> <span class="${!data.developers ? 'catalog-no-reviews' : ''}">${data.developers || "Нет данных"}</span></div>
-                    <div style="margin-bottom: 10px;"><strong>Серия игр:</strong> <span class="${!data.franchises ? 'catalog-no-reviews' : ''}">${data.franchises || "Нет данных"}</span></div>
+                    <div style="margin-bottom: 0px;"><strong>Издатели:</strong> <span class="${!data.publishers ? 'catalog-no-reviews' : ''}">${escapeHtmlCatalog(data.publishers || "Нет данных")}</span></div>
+                    <div style="margin-bottom: 0px;"><strong>Разработчики:</strong> <span class="${!data.developers ? 'catalog-no-reviews' : ''}">${escapeHtmlCatalog(data.developers || "Нет данных")}</span></div>
+                    <div style="margin-bottom: 10px;"><strong>Серия игр:</strong> <span class="${!data.franchises ? 'catalog-no-reviews' : ''}">${escapeHtmlCatalog(data.franchises || "Нет данных")}</span></div>
                     <div style="margin-bottom: 10px;"><strong>Отзывы: </strong><span id="reviewCount">${data.review_count || "0"} </span><span class="${reviewClass}">(${data.percent_positive || "0"}% положительных)</span></div>
                     <div style="margin-bottom: 10px;"><strong>Ранний доступ:</strong> <span class="${earlyAccessClass}">${data.is_early_access ? "Да" : "Нет"}</span></div>
                     <div style="margin-bottom: 10px;"><strong>Русский язык:</strong> <span class="${languageSupportRussianClass}">${languageSupportRussianText}</span></div>
                     ${scriptsConfig.toggleEnglishLangInfo ? `<div style="margin-bottom: 10px;"><strong>Английский язык:</strong> <span class="${languageSupportEnglishClass}">${languageSupportEnglishText}</span></div>` : ''}
                     <div style="margin-bottom: 10px;"><strong>Метки:</strong><br>
                     <div class="custom-tags-container">${tagsHtml}</div></div>
-                    <div style="margin-bottom: 10px;"><strong>Описание:</strong> <span class="${!data.short_description ? 'catalog-no-reviews' : ''}">${data.short_description || "Нет данных"}</span></div>
+                    <div style="margin-bottom: 10px;"><strong>Описание:</strong> <span class="${!data.short_description ? 'catalog-no-reviews' : ''}">${escapeHtmlCatalog(data.short_description || "Нет данных")}</span></div>
                 `;
 
                 ATTILA_tooltip.style.display = 'block';
 
                 const rect = element.getBoundingClientRect();
                 const tooltipRect = ATTILA_tooltip.getBoundingClientRect();
-                ATTILA_tooltip.style.left = `${rect.left + window.scrollX - tooltipRect.width - 4}px`;
-                ATTILA_tooltip.style.top = `${rect.top + window.scrollY - 20}px`;
+                ATTILA_tooltip.style.left = `${Math.max(8, rect.left + window.scrollX - tooltipRect.width - 4)}px`;
+                ATTILA_tooltip.style.top = `${Math.max(8, rect.top + window.scrollY - 20)}px`;
 
                 ATTILA_tooltip.style.opacity = 0;
                 ATTILA_tooltip.style.display = 'block';
@@ -7218,6 +8131,38 @@ if (headerCtn) {
                     </div>
                 `;
 
+                if (document.getElementById('use-catalog-reviews-block')) return;
+
+                const reviewsFilterBlock = document.createElement('div');
+                reviewsFilterBlock.id = 'use-catalog-reviews-block';
+                reviewsFilterBlock.className = 'block search_collapse_block';
+                reviewsFilterBlock.innerHTML = `
+                    <div data-panel="{&quot;focusable&quot;:true,&quot;clickOnActivate&quot;:true}" class="block_header labs_block_header">
+                        <div>Обзоры и рейтинг</div>
+                    </div>
+                    <div class="block_content block_content_inner">
+                        <div class="use-cat-range-grid">
+                            <div class="use-cat-range-field">
+                                <label for="use-cat-rev-min">Обзоров от</label>
+                                <input type="number" id="use-cat-rev-min" min="0" placeholder="0">
+                            </div>
+                            <div class="use-cat-range-field">
+                                <label for="use-cat-rev-max">Обзоров до</label>
+                                <input type="number" id="use-cat-rev-max" min="0" placeholder="∞">
+                            </div>
+                            <div class="use-cat-range-field">
+                                <label for="use-cat-rat-min">Рейтинг от %</label>
+                                <input type="number" id="use-cat-rat-min" min="0" max="100" placeholder="0">
+                            </div>
+                            <div class="use-cat-range-field">
+                                <label for="use-cat-rat-max">Рейтинг до %</label>
+                                <input type="number" id="use-cat-rat-max" min="0" max="100" placeholder="100">
+                            </div>
+                        </div>
+                        <button type="button" id="use-cat-reviews-reset" class="use-cat-reset-btn" style="display:none;">Сбросить</button>
+                    </div>
+                `;
+
                 const tagFilterBlock = document.createElement('div');
                 tagFilterBlock.className = 'block search_collapse_block';
                 tagFilterBlock.innerHTML = `
@@ -7248,12 +8193,44 @@ if (headerCtn) {
                 `;
 
                 const priceBlock = document.querySelector('.block.search_collapse_block[data-collapse-name="price"]');
-                priceBlock.parentNode.insertBefore(filterBlock, priceBlock.nextSibling);
-                priceBlock.parentNode.insertBefore(dlcFilterBlock, filterBlock.nextSibling);
-                priceBlock.parentNode.insertBefore(earlyAccessFilterBlock, dlcFilterBlock.nextSibling);
-                priceBlock.parentNode.insertBefore(dpFilterBlock, earlyAccessFilterBlock.nextSibling);
-                priceBlock.parentNode.insertBefore(tagFilterBlock, dpFilterBlock.nextSibling);
-                priceBlock.parentNode.insertBefore(unhideBlock, tagFilterBlock.nextSibling);
+                const parentContainer = priceBlock?.parentNode || document.querySelector('#additional_search_filters');
+                if (!parentContainer) return;
+
+                const newBlocks = [filterBlock, dlcFilterBlock, earlyAccessFilterBlock, dpFilterBlock, reviewsFilterBlock, tagFilterBlock, unhideBlock];
+                let refNode = priceBlock ? priceBlock.nextSibling : parentContainer.firstChild;
+                newBlocks.forEach(block => {
+                    block.querySelector('.block_header')?.addEventListener('click', () => {
+                        block.classList.toggle('collapsed');
+                    });
+                    parentContainer.insertBefore(block, refNode);
+                    refNode = block.nextSibling;
+                });
+
+                let revDebounce = null;
+                const revInputIds = ['use-cat-rev-min', 'use-cat-rev-max', 'use-cat-rat-min', 'use-cat-rat-max'];
+                const revResetBtn = document.getElementById('use-cat-reviews-reset');
+                const syncRevResetVisibility = () => {
+                    if (!revResetBtn) return;
+                    const anyFilled = revInputIds.some(id => (document.getElementById(id)?.value?.trim() || '') !== '');
+                    revResetBtn.style.display = anyFilled ? 'block' : 'none';
+                };
+                revInputIds.forEach(id => {
+                    document.getElementById(id)?.addEventListener('input', () => {
+                        syncRevResetVisibility();
+                        if (revDebounce) clearTimeout(revDebounce);
+                        revDebounce = setTimeout(() => {
+                            document.querySelectorAll(CAESAR_VISIBLE_ELEMENTS_SELECTOR).forEach(applyRussianLanguageFilter);
+                        }, 250);
+                    });
+                });
+                revResetBtn?.addEventListener('click', () => {
+                    revInputIds.forEach(id => {
+                        const inp = document.getElementById(id);
+                        if (inp) inp.value = '';
+                    });
+                    syncRevResetVisibility();
+                    document.querySelectorAll(CAESAR_VISIBLE_ELEMENTS_SELECTOR).forEach(applyRussianLanguageFilter);
+                });
 
                 document.getElementById('open-tag-modal-btn-styled').addEventListener('click', () => {
                     const modal = document.getElementById('tag-filter-modal');
@@ -7308,13 +8285,11 @@ if (headerCtn) {
 
                 dlcRow.addEventListener('click', () => {
                     const control = dlcRow.querySelector('.tab_filter_control');
-                    const isChecked = !control.classList.contains('checked');
-
                     control.classList.toggle('checked');
                     dlcRow.classList.toggle('checked');
 
                     document.querySelectorAll(CAESAR_VISIBLE_ELEMENTS_SELECTOR).forEach(gameElement => {
-                        applyDlcFilter(gameElement, isChecked);
+                        applyRussianLanguageFilter(gameElement);
                     });
                 });
 
@@ -7426,6 +8401,26 @@ if (headerCtn) {
                 }
 
                 if (isVisible) {
+                    const readNum = (id) => {
+                        const raw = document.getElementById(id)?.value?.trim() || '';
+                        if (raw === '') return null;
+                        const n = Number(raw);
+                        return Number.isFinite(n) ? n : null;
+                    };
+                    const revMin = readNum('use-cat-rev-min');
+                    const revMax = readNum('use-cat-rev-max');
+                    const ratMin = readNum('use-cat-rat-min');
+                    const ratMax = readNum('use-cat-rat-max');
+                    const revVal = Number(gameData.review_count) || 0;
+                    const ratVal = Number(gameData.percent_positive) || 0;
+
+                    if (revMin !== null && revVal < revMin) isVisible = false;
+                    if (isVisible && revMax !== null && revVal > revMax) isVisible = false;
+                    if (isVisible && ratMin !== null && ratVal < ratMin) isVisible = false;
+                    if (isVisible && ratMax !== null && ratVal > ratMax) isVisible = false;
+                }
+
+                if (isVisible) {
                      if (Object.keys(activeTagFilters).length > 0 || Object.keys(hiddenTagFilters).length > 0) {
                         if (!gameData.tagids || gameData.tagids.length === 0) {
                            if (Object.keys(activeTagFilters).length > 0) isVisible = false;
@@ -7461,29 +8456,38 @@ if (headerCtn) {
             }
 
             function animateDisappearance(element) {
-                element.style.transition = 'opacity 0.5s ease-out, transform 0.5s ease-out';
+                if (element.dataset.useHidden === '1') return;
+                element.dataset.useHidden = '1';
+                element.style.transition = 'opacity 0.35s ease-out, transform 0.35s ease-out';
                 element.style.opacity = '0';
-                element.style.transform = 'translateX(-100%)';
+                element.style.transform = 'translateX(-40%)';
 
                 setTimeout(() => {
-                    element.style.display = 'none';
-                }, 500);
+                    if (element.dataset.useHidden === '1') {
+                        element.style.display = 'none';
+                    }
+                }, 350);
             }
 
             function animateAppearance(element) {
+                if (element.dataset.useHidden !== '1') return;
+                element.dataset.useHidden = '0';
                 element.style.display = '';
                 element.style.opacity = '0';
-                element.style.transform = 'translateX(-100%)';
-                element.style.transition = 'opacity 0.5s ease-in-out, transform 0.5s ease-in-out';
+                element.style.transform = 'translateX(-40%)';
+                element.style.transition = 'opacity 0.35s ease-in-out, transform 0.35s ease-in-out';
 
-                setTimeout(() => {
+                requestAnimationFrame(() => {
                     element.style.opacity = '1';
                     element.style.transform = 'translateX(0)';
-                }, 0);
+                });
 
                 setTimeout(() => {
-                    element.style.transition = '';
-                }, 500);
+                    if (element.dataset.useHidden === '0') {
+                        element.style.transition = '';
+                        element.style.transform = '';
+                    }
+                }, 360);
             }
 
             function observeNewElements() {
@@ -7546,18 +8550,18 @@ if (headerCtn) {
                 const time = new Date().toLocaleTimeString('ru-RU', { hour12: false });
                 const line = document.createElement('div');
                 line.className = `orb-log-msg orb-log-${type}`;
-                line.innerHTML = `[${time}] ${message}`;
+                line.textContent = `[${time}] ${message}`;
                 consoleEl.appendChild(line);
                 consoleEl.scrollTop = consoleEl.scrollHeight;
             }
 
             async function initOrbDataGathering() {
-                orb_State.sessionID = typeof unsafeWindow !== 'undefined' ? unsafeWindow.g_sessionID : window.g_sessionID;
+                orb_State.sessionID = resolveCatalogSessionId();
                 try {
                     const resp = await new Promise((resolve, reject) => {
                         GM_xmlhttpRequest({
                             method: 'GET',
-                            url: 'https://store.steampowered.com/dynamicstore/userdata/',
+                            url: `https://store.steampowered.com/dynamicstore/userdata/?_t=${Date.now()}`,
                             onload: resolve,
                             onerror: reject
                         });
@@ -7701,7 +8705,7 @@ if (headerCtn) {
                     GM_xmlhttpRequest({
                         method: "POST",
                         url: "https://store.steampowered.com/recommended/ignorerecommendation/",
-                        data: `sessionid=${orb_State.sessionID}&appid=${appId}&remove=1&snr=1_account_notinterested_`,
+                        data: `sessionid=${encodeURIComponent(orb_State.sessionID || resolveCatalogSessionId())}&appid=${appId}&remove=1&snr=1_account_notinterested_`,
                         headers: { "Content-Type": "application/x-www-form-urlencoded" },
                         onload: function(res) {
                             if (res.status === 200) resolve();
@@ -7900,7 +8904,7 @@ if (headerCtn) {
                 const time = new Date().toLocaleTimeString('ru-RU', { hour12: false });
                 const line = document.createElement('div');
                 line.className = `sth-log-msg sth-log-${type}`;
-                line.innerHTML = `[${time}] ${message}`;
+                line.textContent = `[${time}] ${message}`;
                 consoleEl.appendChild(line);
                 consoleEl.scrollTop = consoleEl.scrollHeight;
             }
@@ -7925,7 +8929,7 @@ if (headerCtn) {
                 const targets = container.querySelectorAll("a.search_result_row:not(.ds_ignored):not(.ds_excluded_by_preferences):not(.ds_owned)");
                 targets.forEach(link => {
                     if (link.querySelector(".steam-hider-checkbox")) return;
-                    if (!link.dataset.dsAppid) return;
+                    if (!link.dataset.dsAppid || link.dataset.dsAppid.includes(',')) return;
 
                     const checkbox = document.createElement("input");
                     checkbox.type = "checkbox";
@@ -8001,7 +9005,7 @@ if (headerCtn) {
                         GM_xmlhttpRequest({
                             method: "POST",
                             url: "https://store.steampowered.com/recommended/ignorerecommendation/",
-                            data: `sessionid=${orb_State.sessionID}&appid=${appId}&remove=0&snr=1_account_notinterested_`,
+                            data: `sessionid=${encodeURIComponent(orb_State.sessionID || resolveCatalogSessionId())}&appid=${appId}&remove=0&snr=1_account_notinterested_`,
                             headers: { "Content-Type": "application/x-www-form-urlencoded" },
                             onload: function(res) {
                                 if (res.status === 200) resolve();
@@ -8114,6 +9118,8 @@ if (headerCtn) {
                 }
 
                 NERVA_toggleHiderMode(false);
+                updateStatsUI();
+                updateMatchingCount();
             }
 
             function MARCUS_buildHiderUI() {
@@ -8432,6 +9438,28 @@ if (headerCtn) {
                 input[type=checkbox].steam-hider-checkbox:checked:after {
                     transform: translate(-50%, -50%) scale(1); box-shadow: 0 0 0 4px #66c0f4;
                 }
+                .use-cat-range-grid {
+                    display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 4px 2px 2px;
+                }
+                .use-cat-range-field {
+                    display: flex; flex-direction: column; gap: 3px;
+                }
+                .use-cat-range-field label {
+                    font-size: 11px; color: #8f98a0; line-height: 1.2;
+                }
+                .use-cat-range-field input {
+                    width: 100%; box-sizing: border-box;
+                    background: #16202d; border: 1px solid #2a3f5a; border-radius: 2px;
+                    color: #e5eef5; padding: 4px 6px; font-size: 12px; outline: none;
+                }
+                .use-cat-range-field input:focus { border-color: #66c0f4; }
+                .use-cat-reset-btn {
+                    margin-top: 7px; width: 100%; padding: 4px 0;
+                    background: rgba(167, 67, 67, 0.28); border: 1px solid rgba(205, 92, 92, 0.45);
+                    color: #ffb3b3; border-radius: 2px; font-size: 11.5px; cursor: pointer;
+                    transition: background-color 0.15s, color 0.15s;
+                }
+                .use-cat-reset-btn:hover { background: rgba(196, 82, 82, 0.5); color: #fff; }
                 .steam-hider-row-selected {
                     background: rgba(102, 192, 244, 0.08) !important;
                 }
@@ -8793,13 +9821,37 @@ if (headerCtn) {
                 }
             `);
 
-            let persistentlyHiddenItems = GM_getValue(HIDDEN_NEWS_GM_KEY, []);
+            const readHiddenNewsSafe = () => {
+                const v = GM_getValue(HIDDEN_NEWS_GM_KEY, []);
+                return Array.isArray(v) ? v : [];
+            };
+
+            let persistentlyHiddenItems = readHiddenNewsSafe();
             let showPersistentlyHidden = false;
 
+            function findAllNewsItems() {
+                const direct = Array.from(findAllNewsItems());
+                if (direct.length > 0) return direct;
+
+                const found = new Set();
+                document.querySelectorAll('a[href*="/news/app/"][href*="/view/"]').forEach((link) => {
+                    let cur = link.parentElement;
+                    for (let depth = 0; cur && depth < 6; depth++, cur = cur.parentElement) {
+                        if (cur.tagName === 'BODY' || cur.id === 'application_root') break;
+                        const newsLinks = cur.querySelectorAll('a[href*="/news/app/"][href*="/view/"]');
+                        if (newsLinks.length === 1 && cur.offsetHeight >= 60 && cur.offsetHeight <= 420) {
+                            found.add(cur);
+                            break;
+                        }
+                    }
+                });
+                return Array.from(found);
+            }
+
             function getNewsIdsFromLink(newsItem) {
-                const linkElement = newsItem.querySelector(NEWS_LINK_SELECTOR);
+                const linkElement = newsItem.querySelector(NEWS_LINK_SELECTOR) || newsItem.querySelector('a[href*="/news/app/"][href*="/view/"]');
                 if (linkElement) {
-                    const href = linkElement.getAttribute('href');
+                    const href = linkElement.getAttribute('href') || '';
                     const match = href.match(/\/news\/app\/(\d+)\/view\/(\d+)/);
                     if (match && match[1] && match[2]) {
                         return {
@@ -8819,11 +9871,12 @@ if (headerCtn) {
                     appID,
                     newsID
                 } = getNewsIdsFromLink(newsItem);
+                const linkElement = newsItem.querySelector(NEWS_LINK_SELECTOR) || newsItem.querySelector('a[href*="/news/app/"][href*="/view/"]');
                 let gameName = null;
-                let newsTitle = newsItem.querySelector(NEWS_TITLE_SELECTOR) ?.textContent.trim() || 'Без заголовка';
+                let newsTitle = newsItem.querySelector(NEWS_TITLE_SELECTOR)?.textContent?.trim() || linkElement?.textContent?.trim() || 'Без заголовка';
                 const appArea = newsItem.querySelector(NEWS_APP_AREA_SELECTOR);
                 if (appArea) {
-                    gameName = appArea.querySelector(NEWS_APP_NAME_SELECTOR) ?.textContent.trim() || null;
+                    gameName = appArea.querySelector(NEWS_APP_NAME_SELECTOR)?.textContent?.trim() || null;
                 }
                 return {
                     appID,
@@ -8948,9 +10001,13 @@ if (headerCtn) {
                 const DRAGGABLE_PANEL_STORAGE_KEY = 'use_newsfilter_panel_position';
 
                 const savedPosition = GM_getValue(DRAGGABLE_PANEL_STORAGE_KEY, null);
-                if (savedPosition) {
-                    controlsContainer.style.top = savedPosition.top;
-                    controlsContainer.style.left = savedPosition.left;
+                if (savedPosition && savedPosition.top && savedPosition.left) {
+                    const parsedTop = parseFloat(savedPosition.top);
+                    const parsedLeft = parseFloat(savedPosition.left);
+                    const safeTop = Number.isFinite(parsedTop) ? Math.max(0, Math.min(parsedTop, Math.max(0, window.innerHeight - 160))) : 20;
+                    const safeLeft = Number.isFinite(parsedLeft) ? Math.max(0, Math.min(parsedLeft, Math.max(0, window.innerWidth - 210))) : Math.max(0, window.innerWidth - 220);
+                    controlsContainer.style.top = `${safeTop}px`;
+                    controlsContainer.style.left = `${safeLeft}px`;
                     controlsContainer.style.right = 'auto';
                 } else {
                      controlsContainer.style.right = '15px';
@@ -9071,7 +10128,7 @@ if (headerCtn) {
                 persistentlyHiddenItems = persistentlyHiddenItems.filter(item => !idsToRestore.includes(item.id));
                 GM_setValue(HIDDEN_NEWS_GM_KEY, persistentlyHiddenItems);
                 updatePersistentHiddenCountDisplay();
-                document.querySelectorAll(NEWS_ITEM_SELECTOR).forEach(itemOnPage => {
+                findAllNewsItems().forEach(itemOnPage => {
                     const {
                         newsID
                     } = getNewsIdsFromLink(itemOnPage);
@@ -9112,7 +10169,7 @@ if (headerCtn) {
                 if (button) {
                     button.textContent = showPersistentlyHidden ? 'Спрятать скрытое' : 'Показать скрытое';
                 }
-                document.querySelectorAll(NEWS_ITEM_SELECTOR).forEach(item => {
+                findAllNewsItems().forEach(item => {
                     const {
                         newsID
                     } = getNewsIdsFromLink(item);
@@ -9131,9 +10188,9 @@ if (headerCtn) {
             }
 
             function applyInitialHide() {
-                persistentlyHiddenItems = GM_getValue(HIDDEN_NEWS_GM_KEY, []);
+                persistentlyHiddenItems = readHiddenNewsSafe();
                 updatePersistentHiddenCountDisplay();
-                const newsItems = document.querySelectorAll(NEWS_ITEM_SELECTOR);
+                const newsItems = findAllNewsItems();
                 newsItems.forEach(item => {
                     const {
                         newsID
@@ -9172,6 +10229,9 @@ if (headerCtn) {
                     }
                 };
                 document.getElementById('use-newsfilter-close-manage-panel-btn').onclick = hideManageHiddenPanel;
+                document.addEventListener('keydown', (e) => {
+                    if (e.key === 'Escape' && isManagePanelOpen()) hideManageHiddenPanel();
+                });
             }
 
             function showManageHiddenPanel() {
@@ -9235,7 +10295,7 @@ if (headerCtn) {
                 persistentlyHiddenItems = persistentlyHiddenItems.filter(item => item.id !== newsIDToRestore);
                 GM_setValue(HIDDEN_NEWS_GM_KEY, persistentlyHiddenItems);
                 updatePersistentHiddenCountDisplay();
-                document.querySelectorAll(NEWS_ITEM_SELECTOR).forEach(itemOnPage => {
+                findAllNewsItems().forEach(itemOnPage => {
                     const {
                         newsID
                     } = getNewsIdsFromLink(itemOnPage);
@@ -9257,7 +10317,7 @@ if (headerCtn) {
                 persistentlyHiddenItems = [];
                 GM_setValue(HIDDEN_NEWS_GM_KEY, []);
                 updatePersistentHiddenCountDisplay();
-                document.querySelectorAll(NEWS_ITEM_SELECTOR).forEach(item => {
+                findAllNewsItems().forEach(item => {
                     item.style.display = '';
                     item.classList.remove('use-newsfilter-newsitem-persistently-hidden', 'use-newsfilter-fading-out');
                     const checkboxArea = item.querySelector('.use-newsfilter-checkbox-area');
@@ -9271,8 +10331,8 @@ if (headerCtn) {
             }
 
             function initNewsFilterEnhanced() {
-                persistentlyHiddenItems = GM_getValue(HIDDEN_NEWS_GM_KEY, []);
-                addNewsCheckboxes(document.querySelectorAll(NEWS_ITEM_SELECTOR));
+                persistentlyHiddenItems = readHiddenNewsSafe();
+                addNewsCheckboxes(findAllNewsItems());
                 createControls();
                 updatePersistentHiddenCountDisplay();
                 updateSelectedCount();
@@ -9297,7 +10357,7 @@ if (headerCtn) {
                 if (hasNewNodes) {
                     if (observerTimeout) clearTimeout(observerTimeout);
                     observerTimeout = setTimeout(() => {
-                        addNewsCheckboxes(document.querySelectorAll(NEWS_ITEM_SELECTOR));
+                        addNewsCheckboxes(findAllNewsItems());
                     }, 100);
                 }
             });
@@ -9322,25 +10382,33 @@ if (headerCtn) {
     // Скрипт для показа годовых и исторических продаж предмета на торговой площадке Steam | https://steamcommunity.com/market/listings/*
     if (scriptsConfig.Kaznachei && unsafeWindow.location.pathname.includes('/market/listings/')) {
         async function fetchSalesInfo() {
+            if (document.getElementById('use-kaznachei-box')) return;
             const urlParts = unsafeWindow.location.pathname.split('/');
             const appId = urlParts[3];
-            const marketHashName = decodeURIComponent(urlParts[4]);
-            const apiUrl = `https://steamcommunity.com/market/pricehistory/?appid=${appId}&market_hash_name=${marketHashName}`;
+            const rawHash = urlParts[4];
+            if (!appId || !rawHash) return;
+            let marketHashName = rawHash;
+            try { marketHashName = decodeURIComponent(rawHash); } catch (e) {}
+            const apiUrl = `https://steamcommunity.com/market/pricehistory/?appid=${encodeURIComponent(appId)}&market_hash_name=${encodeURIComponent(marketHashName)}`;
 
             try {
-                const response = await fetch(apiUrl);
+                const response = await fetch(apiUrl, { credentials: 'include' });
+                if (!response.ok) return;
                 const data = await response.json();
 
-                if (data.success) {
+                if (data.success && Array.isArray(data.prices)) {
+                    const pricePrefix = typeof data.price_prefix === 'string' ? data.price_prefix : '';
+                    const priceSuffix = typeof data.price_suffix === 'string' ? data.price_suffix : (pricePrefix ? '' : ' руб.');
                     const salesData = data.prices;
                     const yearlySales = {};
                     let totalSales = 0;
 
                     salesData.forEach(sale => {
-                        const date = sale[0];
+                        const date = String(sale[0] || '');
                         const price = parseFloat(sale[1]);
-                        const quantity = parseInt(sale[2]);
+                        const quantity = parseInt(sale[2], 10);
                         const year = date.split(' ')[2];
+                        if (!year || isNaN(price) || isNaN(quantity)) return;
 
                         const totalForDay = price * quantity;
 
@@ -9367,7 +10435,7 @@ if (headerCtn) {
                         yearlySales[year].valveShare = valveShare;
                     }
 
-                    displaySalesInfo(yearlySales, totalSales);
+                    displaySalesInfo(yearlySales, totalSales, pricePrefix, priceSuffix);
                 } else {
                     console.error('Не удалось получить информацию о продажах.');
                 }
@@ -9376,8 +10444,11 @@ if (headerCtn) {
             }
         }
 
-        function displaySalesInfo(yearlySales, totalSales) {
+        function displaySalesInfo(yearlySales, totalSales, pricePrefix, priceSuffix) {
+            if (document.getElementById('use-kaznachei-box')) return;
+            const fmtMoney = (val) => `${pricePrefix}${val.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}${priceSuffix}`;
             const salesInfoContainer = document.createElement('div');
+            salesInfoContainer.id = 'use-kaznachei-box';
             salesInfoContainer.style.marginTop = '20px';
             salesInfoContainer.style.padding = '10px';
             salesInfoContainer.style.border = '1px solid #4a4a4a';
@@ -9423,14 +10494,14 @@ if (headerCtn) {
             yearlySalesHeader.innerHTML = '<th style="padding: 8px; text-align: left; border-bottom: 2px solid #4a4a4a; background-color: #171a21; color: #c7d5e0;">Год</th><th style="padding: 8px; text-align: left; border-bottom: 2px solid #4a4a4a; background-color: #171a21; color: #c7d5e0;">Сумма продаж за год</th><th style="padding: 8px; text-align: left; border-bottom: 2px solid #4a4a4a; background-color: #171a21; color: #c7d5e0;">Ушло разработчику</th><th style="padding: 8px; text-align: left; border-bottom: 2px solid #4a4a4a; background-color: #171a21; color: #c7d5e0;">Ушло Valve</th>';
             yearlySalesTable.appendChild(yearlySalesHeader);
 
-            for (const year in yearlySales) {
+            Object.keys(yearlySales).sort().forEach(year => {
                 const row = document.createElement('tr');
-                row.innerHTML = `<td style="padding: 8px; border-bottom: 1px solid #4a4a4a; background-color: #1b2838; color: #c7d5e0;">${year}</td><td style="padding: 8px; border-bottom: 1px solid #4a4a4a; background-color: #1b2838; color: #c7d5e0;">${yearlySales[year].total.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} руб.</td><td style="padding: 8px; border-bottom: 1px solid #4a4a4a; background-color: #1b2838; color: #c7d5e0;">${yearlySales[year].developerShare.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} руб.</td><td style="padding: 8px; border-bottom: 1px solid #4a4a4a; background-color: #1b2838; color: #c7d5e0;">${yearlySales[year].valveShare.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} руб.</td>`;
+                row.innerHTML = `<td style="padding: 8px; border-bottom: 1px solid #4a4a4a; background-color: #1b2838; color: #c7d5e0;">${year}</td><td style="padding: 8px; border-bottom: 1px solid #4a4a4a; background-color: #1b2838; color: #c7d5e0;">${fmtMoney(yearlySales[year].total)}</td><td style="padding: 8px; border-bottom: 1px solid #4a4a4a; background-color: #1b2838; color: #c7d5e0;">${fmtMoney(yearlySales[year].developerShare)}</td><td style="padding: 8px; border-bottom: 1px solid #4a4a4a; background-color: #1b2838; color: #c7d5e0;">${fmtMoney(yearlySales[year].valveShare)}</td>`;
                 yearlySalesTable.appendChild(row);
-            }
+            });
 
             const totalSalesParagraph = document.createElement('p');
-            totalSalesParagraph.textContent = `Сумма продаж за всё время: ${totalSales.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} руб.`;
+            totalSalesParagraph.textContent = `Сумма продаж за всё время: ${fmtMoney(totalSales)}`;
             totalSalesParagraph.style.fontWeight = 'bold';
             totalSalesParagraph.style.fontSize = '16px';
             totalSalesParagraph.style.color = '#c7d5e0';
@@ -9441,13 +10512,13 @@ if (headerCtn) {
             const valveShare = commission * 0.3333;
 
             const developerShareParagraph = document.createElement('p');
-            developerShareParagraph.textContent = `Ушло разработчику: ${developerShare.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} руб.`;
+            developerShareParagraph.textContent = `Ушло разработчику: ${fmtMoney(developerShare)}`;
             developerShareParagraph.style.fontSize = '14px';
             developerShareParagraph.style.color = '#c7d5e0';
             developerShareParagraph.style.fontFamily = '"Motiva Sans", sans-serif';
 
             const valveShareParagraph = document.createElement('p');
-            valveShareParagraph.textContent = `Ушло Valve: ${valveShare.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} руб.`;
+            valveShareParagraph.textContent = `Ушло Valve: ${fmtMoney(valveShare)}`;
             valveShareParagraph.style.fontSize = '14px';
             valveShareParagraph.style.color = '#c7d5e0';
             valveShareParagraph.style.fontFamily = '"Motiva Sans", sans-serif';
@@ -9517,6 +10588,15 @@ if (headerCtn) {
                 });
             }
 
+            function escapeHtmlHome(str) {
+                return String(str ?? '')
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;')
+                    .replace(/'/g, '&#39;');
+            }
+
             function fetchGameData(items, loadingElements) {
                 const inputJson = {
                     ids: items.map(info => info.type === 'sub' ? { packageid: parseInt(info.id, 10) } : { appid: parseInt(info.id, 10) }),
@@ -9528,60 +10608,38 @@ if (headerCtn) {
                     data_request: {
                         include_assets: true,
                         include_release: true,
-                        include_platforms: true,
-                        include_all_purchase_options: true,
-                        include_screenshots: true,
-                        include_trailers: true,
-                        include_ratings: true,
-                        include_tag_count: true,
-                        include_reviews: true,
                         include_basic_info: true,
+                        include_reviews: true,
                         include_supported_languages: true,
-                        include_full_description: false,
-                        include_included_items: true,
-                        included_item_data_request: {
-                            include_assets: true,
-                            include_release: true,
-                            include_platforms: true,
-                            include_all_purchase_options: true,
-                            include_screenshots: true,
-                            include_trailers: true,
-                            include_ratings: true,
-                            include_tag_count: true,
-                            include_reviews: true,
-                            include_basic_info: true,
-                            include_supported_languages: true,
-                            include_full_description: false,
-                            include_included_items: true,
-                            include_assets_without_overrides: true,
-                            apply_user_filters: false,
-                            include_links: true
-                        },
-                        include_assets_without_overrides: true,
-                        apply_user_filters: false,
-                        include_links: true
+                        include_tag_count: 10
                     }
                 };
 
-                GM_xmlhttpRequest({
-                    method: "GET",
-                    url: `${MOREL_API_URL}?input_json=${encodeURIComponent(JSON.stringify(inputJson))}`,
-                    onload: function(response) {
-                        try {
-                            const data = JSON.parse(response.responseText);
-                            processGameData(data, loadingElements);
-                        } catch(e) {
-                            console.error("SteamEnhancer Error: Parse failed", e);
+                return new Promise((resolve) => {
+                    GM_xmlhttpRequest({
+                        method: "GET",
+                        url: `${MOREL_API_URL}?input_json=${encodeURIComponent(JSON.stringify(inputJson))}`,
+                        timeout: 15000,
+                        onload: function(response) {
+                            try {
+                                const data = JSON.parse(response.responseText);
+                                processGameData(data, loadingElements);
+                            } catch (e) {
+                                console.error("SteamEnhancer Error: Parse failed", e);
+                                cleanupSpinners(loadingElements);
+                            }
+                            resolve();
+                        },
+                        onerror: function(err) {
+                            console.error("SteamEnhancer Error: Network fetch failed", err);
                             cleanupSpinners(loadingElements);
+                            resolve();
+                        },
+                        ontimeout: function() {
+                            cleanupSpinners(loadingElements);
+                            resolve();
                         }
-                    },
-                    onerror: function(err) {
-                        console.error("SteamEnhancer Error: Network fetch failed", err);
-                        cleanupSpinners(loadingElements);
-                    },
-                    ontimeout: function() {
-                        cleanupSpinners(loadingElements);
-                    }
+                    });
                 });
             }
 
@@ -9599,19 +10657,19 @@ if (headerCtn) {
                         MUSHROOM_GAME_DATA[key] = {
                             type: type,
                             id: id,
-                            name: item.name,
+                            name: useUnescapeHtml(item.name || '') || undefined,
                             assets: item.assets,
-                            is_early_access: item.is_early_access,
+                            is_early_access: Boolean(item.is_early_access || item.release?.is_early_access),
                             review_count: item.reviews?.summary_filtered?.review_count,
                             percent_positive: item.reviews?.summary_filtered?.percent_positive,
-                            short_description: item.basic_info?.short_description,
-                            publishers: item.basic_info?.publishers?.map(p => p.name).join(", "),
-                            developers: item.basic_info?.developers?.map(d => d.name).join(", "),
-                            franchises: item.basic_info?.franchises?.map(f => f.name).join(", "),
-                            tagids: item.tagids || [],
+                            short_description: useUnescapeHtml(item.basic_info?.short_description || '') || undefined,
+                            publishers: item.basic_info?.publishers?.map(p => useUnescapeHtml(p.name)).filter(Boolean).join(", "),
+                            developers: item.basic_info?.developers?.map(d => useUnescapeHtml(d.name)).filter(Boolean).join(", "),
+                            franchises: item.basic_info?.franchises?.map(f => useUnescapeHtml(f.name)).filter(Boolean).join(", "),
+                            tagids: Array.isArray(item.tagids) ? item.tagids : [],
                             language_support_russian: item.supported_languages?.find(lang => (lang.name && lang.name.toLowerCase() === 'russian') || lang.elanguage === 8),
                             language_support_english: item.supported_languages?.find(lang => (lang.name && lang.name.toLowerCase() === 'english') || lang.elanguage === 0),
-                            release_date: item.release?.steam_release_date ? new Date(item.release.steam_release_date * 1000).toLocaleDateString() : "Нет данных"
+                            release_date: item.release?.steam_release_date ? new Date(item.release.steam_release_date * 1000).toLocaleDateString('ru-RU') : "Нет данных"
                         };
 
                         const selector = type === 'app' ? `a[href*='/app/${id}'], a[data-appid="${id}"]` : `a[href*='/sub/${id}']`;
@@ -9621,11 +10679,9 @@ if (headerCtn) {
                         gameLinks.forEach(link => {
                             const img = link.querySelector('img');
                             if (img && (link.classList.contains('use-img-loading') || !img.getAttribute('src') || img.getAttribute('src') === BLANK_GIF)) {
-                                const fallbackImg = item.assets?.small_capsule
-                                    ? `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/${dir}/${id}/${item.assets.small_capsule}`
-                                    : (item.assets?.header
-                                        ? `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/${dir}/${id}/${item.assets.header}`
-                                        : `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/${dir}/${id}/header.jpg`);
+                                const fallbackImg =
+                                    useResolveSteamAssetUrl(item.assets, dir, id, 'small_capsule') ||
+                                    useBuildSteamAssetUrl(item.assets, dir, id, 'header');
 
                                 img.onload = () => {
                                     link.classList.remove('use-img-loading');
@@ -9683,7 +10739,17 @@ if (headerCtn) {
                 });
 
                 if (newItems.length > 0) {
-                    fetchGameData(newItems, loadingElements);
+                    (async () => {
+                        for (let i = 0; i < newItems.length; i += 50) {
+                            const batch = newItems.slice(i, i + 50);
+                            const batchKeys = new Set(batch.map(b => `${b.type}_${b.id}`));
+                            const batchLoading = loadingElements.filter(le => batchKeys.has(`${le.info.type}_${le.info.id}`));
+                            await fetchGameData(batch, batchLoading);
+                            if (i + 50 < newItems.length) {
+                                await new Promise(r => setTimeout(r, 150));
+                            }
+                        }
+                    })();
                 } else if (loadingElements.length > 0) {
                     cleanupSpinners(loadingElements);
                 }
@@ -9745,7 +10811,14 @@ if (headerCtn) {
                                                     playIcon.innerHTML = `<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>`;
                                                     block.appendChild(playIcon);
                                                 }
+                                            } else {
+                                                placeholderImg.src = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+                                                placeholderImg.style.display = 'block';
                                             }
+                                        },
+                                        onerror: function() {
+                                            placeholderImg.src = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+                                            placeholderImg.style.display = 'block';
                                         }
                                     });
                                 }
@@ -9803,11 +10876,39 @@ if (headerCtn) {
                     timestamp: 0
                 });
                 const now = Date.now();
-                const CACHE_DURATION = 744 * 60 * 60 * 1000;
+                const TAGS_CACHE_DURATION = 744 * 60 * 60 * 1000;
 
-                if (cached.data && (now - cached.timestamp) < CACHE_DURATION) {
+                if (cached.data && (now - cached.timestamp) < TAGS_CACHE_DURATION) {
                     return cached.data;
                 }
+
+                try {
+                    const jsonResp = await new Promise((resolve, reject) => {
+                        GM_xmlhttpRequest({
+                            method: "GET",
+                            url: "https://store.steampowered.com/tagdata/populartags/russian",
+                            timeout: 10000,
+                            onload: resolve,
+                            onerror: reject,
+                            ontimeout: reject
+                        });
+                    });
+                    if (jsonResp.status === 200 && jsonResp.responseText) {
+                        const arr = JSON.parse(jsonResp.responseText);
+                        if (Array.isArray(arr)) {
+                            const tags = {};
+                            for (const entry of arr) {
+                                const id = Number(entry?.tagid);
+                                const name = String(entry?.name || '').trim();
+                                if (!isNaN(id) && id > 0 && name) tags[String(id)] = name;
+                            }
+                            if (Object.keys(tags).length > 0) {
+                                GM_setValue(STEAM_TAGS_CACHE_KEY, { data: tags, timestamp: now });
+                                return tags;
+                            }
+                        }
+                    }
+                } catch (e) {}
 
                 try {
                     const response = await new Promise((resolve, reject) => {
@@ -9879,8 +10980,8 @@ if (headerCtn) {
                 const earlyAccessClass = data.is_early_access ? 'mushroom-early-access-yes' : 'mushroom-early-access-no';
 
                 const dir = data.type === 'sub' ? 'subs' : 'apps';
-                const headerUrl = data.assets?.header ? `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/${dir}/${data.id}/${data.assets.header}` : `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/${dir}/${data.id}/header.jpg`;
-                const imageHtml = `<div style="margin-bottom: 10px;"><img src="${headerUrl}" alt="${data.name || ''}" style="width: 50%; height: auto;"></div>`;
+                const headerUrl = useBuildSteamAssetUrl(data.assets, dir, data.id, 'header');
+                const imageHtml = `<div style="margin-bottom: 10px;"><img src="${escapeHtmlHome(headerUrl)}" alt="${escapeHtmlHome(data.name || '')}" style="width: 50%; height: auto;"></div>`;
 
                 async function getTagNames(tagIds) {
                     const tagsData = await loadSteamTags();
@@ -9891,23 +10992,23 @@ if (headerCtn) {
 
                 const tags = await getTagNames(data.tagids || []);
                 const tagsHtml = tags.map(tag =>
-                    `<div class="mushroom-tag">${tag}</div>`
+                    `<div class="mushroom-tag">${escapeHtmlHome(tag)}</div>`
                 ).join('');
 
                 tooltipContent.innerHTML = `
-                    <div style="margin-bottom: 10px;"><strong>Название:</strong> ${data.name || "Нет данных"}</div>
+                    <div style="margin-bottom: 10px;"><strong>Название:</strong> ${escapeHtmlHome(data.name || "Нет данных")}</div>
                     ${imageHtml}
-                    <div style="margin-bottom: 10px;"><strong>Дата выхода:</strong> ${data.release_date}</div>
-                    <div style="margin-bottom: 0px;"><strong>Издатели:</strong> <span class="${!data.publishers ? 'mushroom-no-reviews' : ''}">${data.publishers || "Нет данных"}</span></div>
-                    <div style="margin-bottom: 0px;"><strong>Разработчики:</strong> <span class="${!data.developers ? 'mushroom-no-reviews' : ''}">${data.developers || "Нет данных"}</span></div>
-                    <div style="margin-bottom: 10px;"><strong>Серия игр:</strong> <span class="${!data.franchises ? 'mushroom-no-reviews' : ''}">${data.franchises || "Нет данных"}</span></div>
+                    <div style="margin-bottom: 10px;"><strong>Дата выхода:</strong> ${escapeHtmlHome(data.release_date)}</div>
+                    <div style="margin-bottom: 0px;"><strong>Издатели:</strong> <span class="${!data.publishers ? 'mushroom-no-reviews' : ''}">${escapeHtmlHome(data.publishers || "Нет данных")}</span></div>
+                    <div style="margin-bottom: 0px;"><strong>Разработчики:</strong> <span class="${!data.developers ? 'mushroom-no-reviews' : ''}">${escapeHtmlHome(data.developers || "Нет данных")}</span></div>
+                    <div style="margin-bottom: 10px;"><strong>Серия игр:</strong> <span class="${!data.franchises ? 'mushroom-no-reviews' : ''}">${escapeHtmlHome(data.franchises || "Нет данных")}</span></div>
                     <div style="margin-bottom: 10px;"><strong>Отзывы: </strong><span id="reviewCount">${data.review_count || "0"} </span><span class="${reviewClass}">(${data.percent_positive || "0"}% положительных)</span></div>
                     <div style="margin-bottom: 10px;"><strong>Ранний доступ:</strong> <span class="${earlyAccessClass}">${data.is_early_access ? "Да" : "Нет"}</span></div>
                     <div style="margin-bottom: 10px;"><strong>Русский язык:</strong> <span class="${languageSupportRussianClass}">${languageSupportRussianText}</span></div>
                     ${scriptsConfig.toggleEnglishLangInfo ? `<div style="margin-bottom: 10px;"><strong>Английский язык:</strong> <span class="${languageSupportEnglishClass}">${languageSupportEnglishText}</span></div>` : ''}
                     <div style="margin-bottom: 10px;"><strong>Метки:</strong><br>
                     <div class="mushroom-tags-container">${tagsHtml}</div></div>
-                    <div style="margin-bottom: 10px;"><strong>Описание:</strong> <span class="${!data.short_description ? 'mushroom-no-reviews' : ''}">${data.short_description || "Нет данных"}</span></div>
+                    <div style="margin-bottom: 10px;"><strong>Описание:</strong> <span class="${!data.short_description ? 'mushroom-no-reviews' : ''}">${escapeHtmlHome(data.short_description || "Нет данных")}</span></div>
                 `;
 
                 ENOKI_tooltip.style.display = 'block';
@@ -9945,24 +11046,23 @@ if (headerCtn) {
             }
 
             function observeNewElements() {
+                let obsTimer = null;
                 const observer = new MutationObserver((mutations) => {
-                    let hasNewElements = false;
-                    mutations.forEach(mutation => {
-                        if (mutation.type === 'childList' && mutation.addedNodes.length > 0) {
-                            hasNewElements = true;
-                        }
-                    });
-
-                    if (hasNewElements) {
-                        collectAndFetchAppIds();
-                        fixYoutubeEmbeds();
+                    if (mutations.some(m => m.type === 'childList' && m.addedNodes.length > 0)) {
+                        if (obsTimer) clearTimeout(obsTimer);
+                        obsTimer = setTimeout(() => {
+                            collectAndFetchAppIds();
+                            fixYoutubeEmbeds();
+                        }, 300);
                     }
                 });
 
-                observer.observe(document.body, {
-                    childList: true,
-                    subtree: true
-                });
+                if (document.body) {
+                    observer.observe(document.body, {
+                        childList: true,
+                        subtree: true
+                    });
+                }
             }
 
             function initialize() {
@@ -10094,6 +11194,7 @@ if (headerCtn) {
             let sr2_languageSupportStats = { noRussianOrNoData: 0, subtitlesOrInterfaceOnly: 0, voice: 0 };
             let sr2_spinning = false;
             const SR2_CLONES_COUNT = 7;
+            let sr2_activeClonesCount = SR2_CLONES_COUNT;
             let sr2_modal = null;
             let sr2_currentViewMode = 'roulette';
             let sr2_collectionSelectedGameAppId = null;
@@ -10109,9 +11210,38 @@ if (headerCtn) {
                 const CACHE_DURATION = 744 * 60 * 60 * 1000;
 
                 if (cached.data && (now - cached.timestamp) < CACHE_DURATION) {
-                    Object.entries(cached.data).forEach(([id, name]) => tagsMap.set(parseInt(id), name));
+                    Object.entries(cached.data).forEach(([id, name]) => tagsMap.set(parseInt(id, 10), name));
                     return;
                 }
+
+                try {
+                    const jsonResp = await new Promise((resolve, reject) => GM_xmlhttpRequest({
+                        method: "GET",
+                        url: "https://store.steampowered.com/tagdata/populartags/russian",
+                        timeout: 10000,
+                        onload: resolve,
+                        onerror: reject,
+                        ontimeout: reject
+                    }));
+                    if (jsonResp.status === 200 && jsonResp.responseText) {
+                        const arr = JSON.parse(jsonResp.responseText);
+                        if (Array.isArray(arr)) {
+                            const tagsObj = {};
+                            for (const entry of arr) {
+                                const id = Number(entry?.tagid);
+                                const name = String(entry?.name || '').trim();
+                                if (!isNaN(id) && id > 0 && name) {
+                                    tagsObj[String(id)] = name;
+                                    tagsMap.set(id, name);
+                                }
+                            }
+                            if (Object.keys(tagsObj).length > 0) {
+                                GM_setValue(SR2_TAGS_CACHE_KEY, { data: tagsObj, timestamp: now });
+                                return;
+                            }
+                        }
+                    }
+                } catch (e) {}
 
                 try {
                     const response = await new Promise((resolve, reject) => GM_xmlhttpRequest({
@@ -10143,7 +11273,7 @@ if (headerCtn) {
                     }
                 }
             }
-            sr2_loadTags();
+            const sr2_tagsReadyPromise = sr2_loadTags();
 
             let sr2_activeFilters = {
                 categories: ["Все"],
@@ -10187,10 +11317,32 @@ if (headerCtn) {
                 }
             }
 
+            function sr2_bindEscHandler() {
+                if (!sr2_modal || sr2_modal._escHandler) return;
+                sr2_modal._escHandler = (event) => {
+                    if (event.key !== "Escape") return;
+                    const helpModal = document.getElementById('sr2_stelicasRouletteHelpModal');
+                    if (helpModal && helpModal.style.display !== 'none') {
+                        helpModal.remove();
+                        if (helpModal._escHandler) document.removeEventListener('keydown', helpModal._escHandler);
+                    } else {
+                        const confirmModal = document.getElementById('sr2_confirmResetModal');
+                        if (confirmModal && confirmModal.style.display !== 'none') {
+                            confirmModal.remove();
+                            if (confirmModal._escHandler) document.removeEventListener('keydown', confirmModal._escHandler);
+                        } else {
+                            sr2_hideRouletteModal();
+                        }
+                    }
+                };
+                document.addEventListener('keydown', sr2_modal._escHandler);
+            }
+
             function sr2_showRouletteModal() {
                 if (sr2_modal && document.body.contains(sr2_modal)) {
                     sr2_modal.style.display = 'flex';
                     document.body.style.overflow = 'hidden';
+                    sr2_bindEscHandler();
                     return;
                 }
 
@@ -10378,24 +11530,7 @@ if (headerCtn) {
                     if (el) el.oninput = sr2_handleRangeFilterChange;
                 });
 
-                sr2_modal._escHandler = (event) => {
-                    if (event.key === "Escape") {
-                        const helpModal = document.getElementById('sr2_stelicasRouletteHelpModal');
-                        if (helpModal && helpModal.style.display !== 'none') {
-                            helpModal.remove();
-                            if(helpModal._escHandler) document.removeEventListener('keydown', helpModal._escHandler);
-                        } else {
-                             const confirmModal = document.getElementById('sr2_confirmResetModal');
-                             if (confirmModal && confirmModal.style.display !== 'none') {
-                                 confirmModal.remove();
-                                 if(confirmModal._escHandler) document.removeEventListener('keydown', confirmModal._escHandler);
-                             } else {
-                                sr2_hideRouletteModal();
-                             }
-                        }
-                    }
-                };
-                document.addEventListener('keydown', sr2_modal._escHandler);
+                sr2_bindEscHandler();
             }
 
             function formatDate(timestamp) {
@@ -10446,11 +11581,12 @@ if (headerCtn) {
                             return;
                         }
 
+                        await sr2_tagsReadyPromise;
                         fileNameDisplay.textContent = "Получение данных из Steam (Регион: US)...";
 
-                        const BATCH_SIZE = 200;
-                        const CONCURRENT_REQUESTS = 10;
-                        const DELAY_BETWEEN_CHUNKS = 1000;
+                        const BATCH_SIZE = 150;
+                        const CONCURRENT_REQUESTS = 5;
+                        const DELAY_BETWEEN_CHUNKS = 500;
 
                         async function fetchBatches(ids, cc, progressPrefix) {
                             let chunks = [];
@@ -10466,11 +11602,12 @@ if (headerCtn) {
                                         ids: chunk.map(id => ({ appid: id })),
                                         context: { language: 'russian', country_code: cc, steam_realm: 1 },
                                         data_request: {
-                                            include_assets: true, include_release: true, include_platforms: true,
-                                            include_all_purchase_options: true, include_screenshots: true,
-                                            include_trailers: true, include_ratings: true, include_tag_count: true,
-                                            include_reviews: true, include_basic_info: true, include_supported_languages: true,
-                                            include_full_description: false, include_included_items: true,
+                                            include_assets: true,
+                                            include_release: true,
+                                            include_tag_count: 20,
+                                            include_reviews: true,
+                                            include_basic_info: true,
+                                            include_supported_languages: true
                                         }
                                     };
                                     const url = `https://api.steampowered.com/IStoreBrowseService/GetItems/v1?input_json=${encodeURIComponent(JSON.stringify(requestData))}`;
@@ -10478,13 +11615,15 @@ if (headerCtn) {
                                     GM_xmlhttpRequest({
                                         method: 'GET',
                                         url: url,
+                                        timeout: 15000,
                                         onload: (res) => {
                                             try {
                                                 const data = JSON.parse(res.responseText);
-                                                resolve(data.response.store_items || []);
-                                            } catch(e) { resolve([]); }
+                                                resolve(data?.response?.store_items || []);
+                                            } catch (e) { resolve([]); }
                                         },
-                                        onerror: () => resolve([])
+                                        onerror: () => resolve([]),
+                                        ontimeout: () => resolve([])
                                     });
                                 }));
 
@@ -10504,8 +11643,8 @@ if (headerCtn) {
 
                         let gameDetails = await fetchBatches(appIds, 'US', 'Получение данных (Регион: US)');
 
-                        const foundIds = new Set(gameDetails.map(g => g.appid.toString()));
-                        const missingAppIds = appIds.filter(id => !foundIds.has(id.toString()));
+                        const foundIds = new Set(gameDetails.map(g => String(g?.appid || g?.id || '')).filter(Boolean));
+                        const missingAppIds = appIds.filter(id => !foundIds.has(String(id)));
 
                         if (missingAppIds.length > 0) {
                             fileNameDisplay.textContent = `Докачка недоступных игр (Регион: RU)...`;
@@ -10514,49 +11653,49 @@ if (headerCtn) {
                         }
 
                         sr2_games = gameDetails.map(game => {
+                            const appIdNum = Number(game?.appid || game?.id || 0);
+                            if (!appIdNum) return null;
                             const releaseDateTS = game.release?.original_release_date || game.release?.steam_release_date;
                             const releaseDate = formatDate(releaseDateTS);
 
                             const langInfo = (game.supported_languages || []).find(l => (l.name && l.name.toLowerCase() === 'russian') || l.elanguage === 8) || {};
                             const parsedLang = {
-                                hasRussian: langInfo.supported || langInfo.subtitles || langInfo.full_audio || false,
-                                interface: langInfo.supported || false,
-                                subtitles: langInfo.subtitles || false,
-                                voice: langInfo.full_audio || false,
+                                hasRussian: Boolean(langInfo.supported || langInfo.subtitles || langInfo.full_audio),
+                                interface: Boolean(langInfo.supported),
+                                subtitles: Boolean(langInfo.subtitles),
+                                voice: Boolean(langInfo.full_audio),
                                 noData: Object.keys(langInfo).length === 0
                             };
 
-                            if(parsedLang.voice || parsedLang.subtitles) {
+                            if (parsedLang.voice || parsedLang.subtitles) {
                                 parsedLang.hasRussian = true;
                                 parsedLang.interface = true;
                             }
 
-                            const picUrl = game.assets?.header
-                                ? `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${game.appid}/${game.assets.header}`
-                                : `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${game.appid}/header.jpg`;
+                            const picUrl = useBuildSteamAssetUrl(game.assets, 'apps', appIdNum, 'header');
 
                             return {
-                                game_id: game.appid.toString(),
-                                name: game.name || '',
-                                categories: Array.from(gameCategories.get(game.appid) || []),
-                                type: typeof game.type === 'number' ? game.type.toString() : '',
-                                tags: (game.tagids || []).map(tagId => tagsMap.get(tagId) || tagId.toString()),
+                                game_id: String(appIdNum),
+                                name: useUnescapeHtml(game.name || '').trim(),
+                                categories: Array.from(gameCategories.get(appIdNum) || []),
+                                type: typeof game.type === 'number' ? String(game.type) : '',
+                                tags: (game.tagids || []).map(tagId => tagsMap.get(tagId) || String(tagId)),
                                 release_date: releaseDate,
-                                release_timestamp: releaseDateTS ? parseInt(releaseDateTS) : 0,
+                                release_timestamp: releaseDateTS ? parseInt(releaseDateTS, 10) : 0,
                                 review_percentage: game.reviews?.summary_filtered?.percent_positive ?? 0,
                                 review_count: game.reviews?.summary_filtered?.review_count ?? 0,
                                 is_free: game.is_free === true,
-                                is_early_access: game.is_early_access === true,
-                                publishers: (game.basic_info?.publishers || []).map(p => p.name).join(';'),
-                                developers: (game.basic_info?.developers || []).map(d => d.name).join(';'),
-                                franchises: (game.basic_info?.franchises || []).map(f => f.name).join(';'),
-                                short_description: (game.basic_info?.short_description || '').replace(/\r?\n/g, ' '),
-                                'Steam-Link': `https://steamcommunity.com/app/${game.appid}`,
+                                is_early_access: Boolean(game.is_early_access || game.release?.is_early_access),
+                                publishers: (game.basic_info?.publishers || []).map(p => useUnescapeHtml(p.name)).filter(Boolean).join(', '),
+                                developers: (game.basic_info?.developers || []).map(d => useUnescapeHtml(d.name)).filter(Boolean).join(', '),
+                                franchises: (game.basic_info?.franchises || []).map(f => useUnescapeHtml(f.name)).filter(Boolean).join(', '),
+                                short_description: useUnescapeHtml(game.basic_info?.short_description || '').replace(/\r?\n/g, ' ').trim(),
+                                'Steam-Link': `https://steamcommunity.com/app/${appIdNum}`,
                                 Pic: picUrl,
                                 parsed_release_year: sr2_parseReleaseYear(releaseDate),
                                 parsed_language_support: parsedLang
                             };
-                        }).filter(g => g.game_id && g.name);
+                        }).filter(g => g && g.game_id && g.name);
 
                         sr2_filteredGames = [...sr2_games];
                         fileNameDisplay.textContent = `Успешно загружено игр: ${sr2_games.length}`;
@@ -10612,7 +11751,7 @@ if (headerCtn) {
                 const sortVal = sortSelect ? sortSelect.value : 'default';
 
                 let gamesToRender = [...sr2_filteredGames];
-                const getSmartRating = g => (g.review_percentage / 100) * g.review_count;
+                const getSmartRating = g => (g.review_percentage / 100) * Math.log1p(g.review_count);
 
                 if (sortVal === 'name_asc') {
                     gamesToRender.sort((a, b) => a.name.localeCompare(b.name));
@@ -11192,8 +12331,9 @@ if (headerCtn) {
                 }
                 const fragment = document.createDocumentFragment();
                 const itemActualWidth = 164;
+                sr2_activeClonesCount = Math.max(SR2_CLONES_COUNT, Math.ceil(64 / sr2_filteredGames.length));
 
-                for (let i = 0; i < SR2_CLONES_COUNT; i++) {
+                for (let i = 0; i < sr2_activeClonesCount; i++) {
                     sr2_filteredGames.forEach(game => {
                         const div = document.createElement('div');
                         div.className = 'sr2_gameItem';
@@ -11211,12 +12351,8 @@ if (headerCtn) {
                     });
                 }
                 roulette.appendChild(fragment);
-                roulette.style.transform = 'translateX(0)';
-                 if (sr2_filteredGames.length > 0) {
-                      roulette.style.width = `${itemActualWidth * sr2_filteredGames.length * SR2_CLONES_COUNT}px`;
-                 } else {
-                      roulette.style.width = '100%';
-                 }
+                roulette.style.transform = 'translateX(0px)';
+                roulette.style.width = `${itemActualWidth * sr2_filteredGames.length * sr2_activeClonesCount}px`;
             }
 
             function sr2_spin() {
@@ -11255,7 +12391,7 @@ if (headerCtn) {
                     targetIndex = Math.floor(Math.random() * originalCount);
                 }
 
-                const clonesBeforeTarget = Math.floor(SR2_CLONES_COUNT / 2);
+                const clonesBeforeTarget = Math.max(1, Math.floor(sr2_activeClonesCount * 0.7));
                 const targetCloneIndex = clonesBeforeTarget * originalCount + targetIndex;
                 const rouletteContainer = document.getElementById('sr2_rouletteContainer');
                 const targetPosition = targetCloneIndex * itemActualWidth - (rouletteContainer.offsetWidth / 2) + (itemActualWidth / 2);
@@ -11263,12 +12399,12 @@ if (headerCtn) {
                 let currentTranslateX = 0;
                 const transformValue = roulette.style.transform;
                 if (transformValue && transformValue.startsWith('translateX(')) {
-                    currentTranslateX = parseFloat(transformValue.replace('translateX(', '').replace('px)', ''));
+                    currentTranslateX = parseFloat(transformValue.replace('translateX(', '').replace('px)', '')) || 0;
                 }
                 const startPosition = -currentTranslateX;
 
                 const startTime = performance.now();
-                const duration = Math.max(3000, Math.min(7000, originalCount * 100));
+                const duration = originalCount === 1 ? 1500 : Math.max(3000, Math.min(5500, originalCount * 100));
 
                 function animate(timestamp) {
                     const elapsed = timestamp - startTime;
@@ -11276,13 +12412,13 @@ if (headerCtn) {
                     const easedProgress = 1 - Math.pow(1 - progress, 4);
 
                     const currentX = startPosition + (targetPosition - startPosition) * easedProgress;
-                    roulette.style.transform = `translateX(-${currentX}px)`;
+                    roulette.style.transform = `translateX(${-currentX}px)`;
 
                     if (progress < 1) {
                         requestAnimationFrame(animate);
                     } else {
                         roulette.style.transition = 'none';
-                        roulette.style.transform = `translateX(-${targetPosition}px)`;
+                        roulette.style.transform = `translateX(${-targetPosition}px)`;
                         setTimeout(() => { roulette.style.transition = ''; }, 50);
                         sr2_spinning = false;
                         sr2_showResult(sr2_filteredGames[targetIndex]);
@@ -12168,6 +13304,14 @@ if (headerCtn) {
 
             sr2_addModalStyles();
             sr2_addRouletteBlock();
+            if (!document.getElementById('sr2_stelicasRouletteBlock') && document.body) {
+                const obs = new MutationObserver((_m, o) => {
+                    sr2_addRouletteBlock();
+                    if (document.getElementById('sr2_stelicasRouletteBlock')) o.disconnect();
+                });
+                obs.observe(document.body, { childList: true, subtree: true });
+                setTimeout(() => obs.disconnect(), 8000);
+            }
 
         })();
     }
@@ -12264,7 +13408,16 @@ if (headerCtn) {
                 read: `<svg width="20" height="16" viewBox="0 0 32 32" fill="#8f98a0" xmlns="http://www.w3.org/2000/svg"><path d="M20.139 18.934l9.787-7.999-13.926-9.833-13.89 9.833 9.824 8.032 8.205-0.033zM12.36 19.936l-9.279 10.962h25.876l-9.363-10.9-7.234-0.062zM20.705 19.803l9.291 11.084v-18.952l-9.291 7.868zM2.004 11.935v18.952l9.291-11.084-9.291-7.868z"/></svg>`
             };
 
-            const BATCH_SIZE = 200;
+            const BATCH_SIZE = 150;
+
+            function escapeHtmlSledilka(str) {
+                return String(str ?? '')
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;')
+                    .replace(/'/g, '&#39;');
+            }
             const MILLISECONDS_IN_HOUR = 60 * 60 * 1000;
             const API_RETRY_DELAY = 3000;
             const MAX_API_RETRIES = 2;
@@ -12881,12 +14034,45 @@ if (headerCtn) {
                 if (!initialAvatarLink) { return; }
                 if (document.querySelector('.sledilka-container')) { return; }
 
-                const updateSettings = GM_getValue(STORAGE_KEYS.UPDATE_SETTINGS, {
+                if (!document.getElementById('sledilka-extra-styles')) {
+                    const extraStyle = document.createElement('style');
+                    extraStyle.id = 'sledilka-extra-styles';
+                    extraStyle.textContent = `
+                        .sledilka-filter-bar {
+                            display: flex;
+                            gap: 8px;
+                            padding: 8px 15px;
+                            background: #141c26;
+                            border-bottom: 1px solid #2a475e;
+                            flex-shrink: 0;
+                        }
+                        .sledilka-filter-bar select,
+                        .sledilka-filter-bar input {
+                            background: #1b2838;
+                            color: #c6d4df;
+                            border: 1px solid #2a475e;
+                            border-radius: 2px;
+                            padding: 5px 8px;
+                            font-size: 12px;
+                            outline: none;
+                        }
+                        .sledilka-filter-bar select { flex: 0 0 175px; cursor: pointer; }
+                        .sledilka-filter-bar input { flex-grow: 1; min-width: 0; }
+                        .sledilka-filter-bar select:focus,
+                        .sledilka-filter-bar input:focus { border-color: #67c1f5; }
+                    `;
+                    document.head.appendChild(extraStyle);
+                }
+
+                const defaultUpdateSettings = {
                     wishlist: true,
                     library: true,
                     recheckRussian: true,
-                    recheckPartial: false
-                });
+                    recheckPartial: false,
+                    autoUpdate: false,
+                    autoUpdateIntervalHours: 24
+                };
+                const updateSettings = { ...defaultUpdateSettings, ...GM_getValue(STORAGE_KEYS.UPDATE_SETTINGS, {}) };
 
                 const container = $(`
                         <div class="sledilka-container">
@@ -12911,15 +14097,41 @@ if (headerCtn) {
                                                     <label><input type="checkbox" id="sledilkaRecheckRussian" ${updateSettings.recheckRussian ? 'checked' : ''}> Перепроверять игры с русским</label>
                                                     <label id="sledilkaRecheckPartialLabel"><input type="checkbox" id="sledilkaRecheckPartial" ${updateSettings.recheckPartial ? 'checked' : ''}> ...только без полной локализации</label>
                                                 </div>
+                                                <div id="sledilkaAutoUpdateSettings" style="margin-top: 6px; border-top: 1px solid #2a475e; padding-top: 6px;">
+                                                    <label><input type="checkbox" id="sledilkaAutoUpdate" ${updateSettings.autoUpdate ? 'checked' : ''}> Автообновление в фоне</label>
+                                                    <div style="display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: #8f98a0; padding-left: 20px;">
+                                                        <span>Интервал:</span>
+                                                        <select id="sledilkaAutoUpdateInterval" style="background: #1b2838; color: #c6d4df; border: 1px solid #2a475e; border-radius: 2px; padding: 2px 6px; font-size: 12px;" ${updateSettings.autoUpdate ? '' : 'disabled'}>
+                                                            <option value="12" ${Number(updateSettings.autoUpdateIntervalHours) === 12 ? 'selected' : ''}>12 ч.</option>
+                                                            <option value="24" ${Number(updateSettings.autoUpdateIntervalHours) === 24 ? 'selected' : ''}>24 ч.</option>
+                                                        </select>
+                                                    </div>
+                                                </div>
                                             </div>
                                         </div>
                                         <button class="sledilka-refresh-btn">⟳ Обновить</button>
+                                        <button class="sledilka-read-all-btn" title="Отметить все уведомления как прочитанные">✓ Все</button>
                                         <button class="sledilka-clear-btn">× Очистить</button>
                                         <button class="sledilka-calendar-btn">${calendarIcon}</button>
                                         <button class="sledilka-storage-btn">${storageIcon}</button>
                                     </div>
                                 </div>
                                  <div class="sledilka-progress-bar"><div class="sledilka-progress-bar-inner"></div></div>
+                                 <div class="sledilka-filter-bar">
+                                     <select id="sledilkaNotifTypeFilter">
+                                         <option value="all">Все уведомления</option>
+                                         <option value="unread">Непрочитанные</option>
+                                         <option value="wishlist">Желаемое</option>
+                                         <option value="local_wishlist">Лок. желаемое</option>
+                                         <option value="library">Библиотека</option>
+                                         <option value="date">Дата выхода</option>
+                                         <option value="ru_lang">Русский язык</option>
+                                         <option value="ea_status">Ранний доступ</option>
+                                         <option value="demo_playtest">Демо / Плейтест</option>
+                                         <option value="delisted">Снятие / Возврат</option>
+                                     </select>
+                                     <input type="text" id="sledilkaNotifSearch" placeholder="Поиск по названию или AppID...">
+                                 </div>
                                  <div class="sledilka-panel-content"></div>
                             </div>
                         </div>`);
@@ -12961,6 +14173,22 @@ if (headerCtn) {
                 const panel = container.find('.sledilka-panel');
                 container.find('.sledilka-button').on('click', function(e) { e.stopPropagation(); togglePanel(); });
                 container.find('.sledilka-refresh-btn').on('click', (e) => { e.stopPropagation(); if (!updateInProgress) updateData(); });
+                container.find('.sledilka-read-all-btn').on('click', (e) => {
+                    e.stopPropagation();
+                    let changed = false;
+                    notifications.forEach(n => {
+                        if (!n.read) {
+                            n.read = true;
+                            changed = true;
+                        }
+                    });
+                    if (changed) {
+                        GM_setValue(STORAGE_KEYS.NOTIFICATIONS, notifications);
+                        updateNotificationPanel();
+                        updateBadge();
+                        showInfoIndicator("Все уведомления отмечены как прочитанные.");
+                    }
+                });
                 container.find('.sledilka-clear-btn').on('click', (e) => {
                     e.stopPropagation();
                     if (confirm("Вы уверены, что хотите очистить ВСЕ уведомления?")) {
@@ -12974,6 +14202,9 @@ if (headerCtn) {
                 container.find('.sledilka-calendar-btn').on('click', (e) => { e.stopPropagation(); showCalendarModal(); });
                 container.find('.sledilka-storage-btn').on('click', (e) => { e.stopPropagation(); showStorageModal(); });
 
+                container.find('#sledilkaNotifTypeFilter').on('change', () => updateNotificationPanel());
+                container.find('#sledilkaNotifSearch').on('input', () => updateNotificationPanel());
+
                 const settingsBtn = container.find('.sledilka-settings-btn');
                 const settingsDropdown = container.find('.sledilka-settings-dropdown');
                 const libCheck = $('#sledilkaUpdateLibrary');
@@ -12981,6 +14212,8 @@ if (headerCtn) {
                 const recheckPartialCheck = $('#sledilkaRecheckPartial');
                 const recheckPartialLabel = $('#sledilkaRecheckPartialLabel');
                 const libSubSettings = $('#sledilkaLibrarySubSettings');
+                const autoUpdateCheck = $('#sledilkaAutoUpdate');
+                const autoUpdateIntervalSelect = $('#sledilkaAutoUpdateInterval');
 
                 function toggleSubSettings() {
                     const libIsChecked = libCheck.is(':checked');
@@ -12993,6 +14226,7 @@ if (headerCtn) {
                         recheckRuCheck.prop('disabled', false);
                         togglePartialRecheckOption();
                     }
+                    autoUpdateIntervalSelect.prop('disabled', !autoUpdateCheck.is(':checked'));
                 }
 
                 function togglePartialRecheckOption() {
@@ -13025,13 +14259,15 @@ if (headerCtn) {
                     e.stopPropagation();
                 });
 
-                $('#sledilkaUpdateWishlist, #sledilkaUpdateLibrary, #sledilkaRecheckRussian, #sledilkaRecheckPartial').on('change', function() {
+                $('#sledilkaUpdateWishlist, #sledilkaUpdateLibrary, #sledilkaRecheckRussian, #sledilkaRecheckPartial, #sledilkaAutoUpdate, #sledilkaAutoUpdateInterval').on('change', function() {
                     toggleSubSettings();
                     const newSettings = {
                         wishlist: $('#sledilkaUpdateWishlist').is(':checked'),
                         library: $('#sledilkaUpdateLibrary').is(':checked'),
                         recheckRussian: $('#sledilkaRecheckRussian').is(':checked'),
-                        recheckPartial: $('#sledilkaRecheckPartial').is(':checked')
+                        recheckPartial: $('#sledilkaRecheckPartial').is(':checked'),
+                        autoUpdate: $('#sledilkaAutoUpdate').is(':checked'),
+                        autoUpdateIntervalHours: parseInt($('#sledilkaAutoUpdateInterval').val(), 10) || 24
                     };
                     GM_setValue(STORAGE_KEYS.UPDATE_SETTINGS, newSettings);
                 });
@@ -13054,15 +14290,17 @@ if (headerCtn) {
                 });
             }
 
-            function togglePanel() {
+            function togglePanel(forceState) {
                 updateStatusIndicator();
                 const panel = $('.sledilka-panel');
-                panel.toggle();
-                isPanelOpen = !isPanelOpen;
+                const nextOpen = typeof forceState === 'boolean' ? forceState : !isPanelOpen;
+                isPanelOpen = nextOpen;
                 if (isPanelOpen) {
                     panel.css('display', 'flex');
                     updateBadge();
                     updateNotificationPanel();
+                } else {
+                    panel.hide();
                 }
             }
 
@@ -13114,14 +14352,20 @@ if (headerCtn) {
                      if (notification.changeType === 'demo_removed') return `${prefix}_demo_removed`;
                      if (notification.changeType === 'playtest_added') return `${prefix}_playtest_added`;
                      if (notification.changeType === 'playtest_removed') return `${prefix}_playtest_removed`;
+                     if (notification.changeType === 'delisted') return `${prefix}_delisted`;
+                     if (notification.changeType === 'relisted') return `${prefix}_relisted`;
                 }
                 if (notification.source === 'library') {
                      if (notification.changeType === 'ea_status') return 'owned_ea';
                      if (notification.changeType === 'ru_lang') return 'owned_ru';
+                     if (notification.changeType === 'delisted') return 'owned_delisted';
+                     if (notification.changeType === 'relisted') return 'owned_relisted';
                 }
                 if ('oldDate' in notification) return 'wishlist_date';
                 if (notification.changeType === 'ea_status') return 'owned_ea';
                 if (notification.changeType === 'ru_lang') return 'owned_ru';
+                if (notification.changeType === 'delisted') return 'owned_delisted';
+                if (notification.changeType === 'relisted') return 'owned_relisted';
                 return 'unknown';
             }
 
@@ -13141,8 +14385,14 @@ if (headerCtn) {
                     case 'local_wishlist_playtest_added': return 'Лок. желаемое (Появился плейтест)';
                     case 'wishlist_playtest_removed': return 'Желаемое (Плейтест скрыт)';
                     case 'local_wishlist_playtest_removed': return 'Лок. желаемое (Плейтест скрыт)';
+                    case 'wishlist_delisted': return 'Желаемое (Снята / Скрыта)';
+                    case 'local_wishlist_delisted': return 'Лок. желаемое (Снята / Скрыта)';
+                    case 'wishlist_relisted': return 'Желаемое (Снова доступна)';
+                    case 'local_wishlist_relisted': return 'Лок. желаемое (Снова доступна)';
                     case 'owned_ea': return 'Библиотека (Ранний доступ)';
                     case 'owned_ru': return 'Библиотека (Русский язык)';
+                    case 'owned_delisted': return 'Библиотека (Снята / Скрыта)';
+                    case 'owned_relisted': return 'Библиотека (Снова доступна)';
                     default: return 'Уведомление';
                 }
             }
@@ -13152,6 +14402,8 @@ if (headerCtn) {
                 if (type.includes('demo_removed')) return `Демоверсия игры была удалена или скрыта.`;
                 if (type.includes('playtest_added')) return `У игры открылась запись на плейтест!`;
                 if (type.includes('playtest_removed')) return `Плейтест игры завершился или был скрыт.`;
+                if (type.endsWith('_delisted')) return `<span style="color:#ff6961;">Игра снята с продажи или скрыта в магазине (US).</span>`;
+                if (type.endsWith('_relisted')) return `<span style="color:#8cc540;">Игра снова стала доступна в магазине Steam!</span>`;
 
                 if (type.endsWith('_ru')) {
                     const changeDetails = notification.ruChangeDetails;
@@ -13201,22 +14453,56 @@ if (headerCtn) {
                 const panelContent = $('.sledilka-panel-content');
                 if (!panelContent.length) return;
                 panelContent.find('.sledilka-notification-item, .sledilka-loading-indicator, .sledilka-error-indicator').remove();
-                $('.sledilka-panel-title').text(`Уведомления (${notifications.length})`);
                 notifications.sort((a, b) => {
                     if (a.read === b.read) {
                         return b.timestamp - a.timestamp;
                     }
                     return a.read ? 1 : -1;
                 });
-                if (notifications.length === 0) {
-                    panelContent.append('<div class="sledilka-loading-indicator" style="color: #8f98a0;">Нет новых уведомлений</div>');
+
+                const typeFilter = $('#sledilkaNotifTypeFilter').val() || 'all';
+                const searchQuery = ($('#sledilkaNotifSearch').val() || '').trim().toLowerCase();
+
+                const filteredList = notifications
+                    .map((notification, index) => ({
+                        notification,
+                        index,
+                        type: getNotificationType(notification)
+                    }))
+                    .filter(({ notification, type }) => {
+                        if (searchQuery) {
+                            const nameMatch = (notification.name || '').toLowerCase().includes(searchQuery);
+                            const idMatch = String(notification.appid || '').includes(searchQuery);
+                            if (!nameMatch && !idMatch) return false;
+                        }
+                        switch (typeFilter) {
+                            case 'unread': return !notification.read;
+                            case 'wishlist': return type.startsWith('wishlist_');
+                            case 'local_wishlist': return type.startsWith('local_wishlist_');
+                            case 'library': return type.startsWith('owned_');
+                            case 'date': return type.endsWith('_date');
+                            case 'ru_lang': return type.endsWith('_ru');
+                            case 'ea_status': return type.endsWith('_ea');
+                            case 'demo_playtest': return type.includes('demo_') || type.includes('playtest_');
+                            case 'delisted': return type.endsWith('_delisted') || type.endsWith('_relisted');
+                            default: return true;
+                        }
+                    });
+
+                const titleCountText = filteredList.length !== notifications.length
+                    ? `Уведомления (${filteredList.length} / ${notifications.length})`
+                    : `Уведомления (${notifications.length})`;
+                $('.sledilka-panel-title').text(titleCountText);
+
+                if (filteredList.length === 0) {
+                    const emptyText = notifications.length === 0 ? 'Нет новых уведомлений' : 'По выбранным фильтрам ничего не найдено';
+                    panelContent.append(`<div class="sledilka-loading-indicator" style="color: #8f98a0;">${emptyText}</div>`);
                     return;
                 }
-                notifications.slice(0, 5000).forEach((notification, index) => {
-                    const notificationType = getNotificationType(notification);
-                    const imageUrl = notification.header ?
-                        `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${notification.appid}/${notification.header}` :
-                        `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${notification.appid}/header.jpg`;
+
+                filteredList.slice(0, 5000).forEach(({ notification, index, type: notificationType }) => {
+                    const imageUrl = useResolveStoredHeaderUrl(notification.appid, notification.header);
+                    const safeNotifName = escapeHtmlSledilka(useUnescapeHtml(notification.name || `Игра #${notification.appid}`));
                     const item = $(`
                         <div class="sledilka-notification-item ${notification.read ? '' : 'sledilka-notification-unread'}" data-index="${index}">
                             <div class="sledilka-notification-controls">
@@ -13227,7 +14513,7 @@ if (headerCtn) {
                             </div>
                             <div class="sledilka-notification-content">
                                 <a href="https://store.steampowered.com/app/${notification.appid}" target="_blank">
-                                    <img src="${imageUrl}"
+                                    <img src="${escapeHtmlSledilka(imageUrl)}"
                                          class="sledilka-notification-image" loading="lazy"
                                          onerror="this.onerror=null; this.src='https://i.imgur.com/yF0hawg.jpeg'; this.style.objectFit='contain';">
                                 </a>
@@ -13235,7 +14521,7 @@ if (headerCtn) {
                                     <div class="sledilka-notification-type">${getNotificationTitle(notificationType)}</div>
                                     <a href="https://store.steampowered.com/app/${notification.appid}"
                                        class="sledilka-notification-game-title" target="_blank">
-                                        ${notification.name || `Игра #${notification.appid}`}
+                                        ${safeNotifName}
                                     </a>
                                     <div class="sledilka-notification-details">
                                         ${getNotificationDetailsHTML(notification, notificationType)}
@@ -13257,8 +14543,6 @@ if (headerCtn) {
                                 updateNotificationPanel();
                                 updateBadge();
                             });
-                        } else {
-                            console.error("Ошибка удаления: неверный индекс", itemIndex);
                         }
                     });
                     item.find('.sledilka-toggle-read-btn').on('click', (e) => {
@@ -13271,8 +14555,9 @@ if (headerCtn) {
                             $(e.currentTarget).html(notifications[itemIndex].read ? envelopeIcons.read : envelopeIcons.unread);
                             $(e.currentTarget).attr('title', notifications[itemIndex].read ? 'Пометить как непрочитанное' : 'Пометить как прочитанное');
                             updateBadge();
-                        } else {
-                            console.error("Ошибка чтения/нечтения: неверный индекс", itemIndex);
+                            if (typeFilter === 'unread') {
+                                updateNotificationPanel();
+                            }
                         }
                     });
                     panelContent.append(item);
@@ -13364,61 +14649,71 @@ if (headerCtn) {
                     GM_xmlhttpRequest({
                         method: 'GET',
                         url: 'https://store.steampowered.com/dynamicstore/userdata/?_t=' + Date.now(),
+                        timeout: 15000,
                         onload: function(response) {
+                            if (response.status < 200 || response.status >= 400) {
+                                resolve({ ok: false, wishlist: [], owned: [], error: `HTTP ${response.status}` });
+                                return;
+                            }
                             try {
                                 const data = JSON.parse(response.responseText);
+                                if (!data || !Array.isArray(data.rgWishlist) || !Array.isArray(data.rgOwnedApps)) {
+                                    resolve({ ok: false, wishlist: [], owned: [], error: 'Некорректный формат userdata' });
+                                    return;
+                                }
                                 resolve({
-                                    wishlist: data.rgWishlist || [],
-                                    owned: data.rgOwnedApps || []
+                                    ok: true,
+                                    wishlist: data.rgWishlist,
+                                    owned: data.rgOwnedApps
                                 });
                             } catch (e) {
-                                console.error("Ошибка парсинга UserData:", e);
-                                resolve({
-                                    wishlist: [],
-                                    owned: []
-                                });
+                                resolve({ ok: false, wishlist: [], owned: [], error: 'Ошибка разбора userdata' });
                             }
                         },
-                        onerror: function(error) {
-                            console.error("Ошибка запроса UserData:", error);
-                            resolve({
-                                wishlist: [],
-                                owned: []
-                            });
+                        onerror: function() {
+                            resolve({ ok: false, wishlist: [], owned: [], error: 'Сетевая ошибка userdata' });
+                        },
+                        ontimeout: function() {
+                            resolve({ ok: false, wishlist: [], owned: [], error: 'Таймаут запроса userdata' });
                         }
                     });
                 });
             }
 
             async function fetchGameDetails(appIds, includeLanguages = false) {
-                if (!appIds || appIds.length === 0) return [];
+                if (!appIds || appIds.length === 0) {
+                    return { items: [], succeededRequestedIds: new Set() };
+                }
                 const batches = [];
                 for (let i = 0; i < appIds.length; i += BATCH_SIZE) {
                     batches.push(appIds.slice(i, i + BATCH_SIZE));
                 }
                 const allDetails = [];
+                const succeededRequestedIds = new Set();
                 for (const batch of batches) {
-                    const details = await fetchBatchDetails(batch, includeLanguages);
-                    allDetails.push(...details);
+                    const batchRes = await fetchBatchDetails(batch, includeLanguages);
+                    if (batchRes.ok) {
+                        batch.forEach(id => succeededRequestedIds.add(id));
+                        allDetails.push(...batchRes.items);
+                    }
                     await new Promise(resolve => setTimeout(resolve, 500));
                 }
-                return allDetails;
+                return { items: allDetails, succeededRequestedIds };
             }
 
-            async function fetchBatchDetails(appIds, includeLanguages = false, retries = MAX_API_RETRIES) {
+            async function fetchSingleCountryBatch(appIds, countryCode, includeLanguages = false, retries = MAX_API_RETRIES) {
                 const requestData = {
-                    ids: appIds.map(appid => ({
-                        appid
-                    })),
+                    ids: appIds.map(appid => ({ appid })),
                     context: {
                         language: 'russian',
-                        country_code: 'US',
+                        country_code: countryCode,
                         steam_realm: 1
                     },
                     data_request: {
                         include_assets: true,
                         include_release: true,
-                        include_basic_info: true
+                        include_basic_info: true,
+                        include_included_items: true
                     }
                 };
                 if (includeLanguages) {
@@ -13434,37 +14729,55 @@ if (headerCtn) {
                                 try {
                                     if (response.status >= 200 && response.status < 400) {
                                         const data = JSON.parse(response.responseText);
-                                        resolve(data.response?.store_items || []);
+                                        if (data && data.response) {
+                                            resolve({ ok: true, items: data.response.store_items || [] });
+                                        } else {
+                                            reject(new Error('Invalid API response'));
+                                        }
                                     } else {
-                                        console.warn(`API Request Failed (Status: ${response.status}) for batch:`, appIds);
                                         reject(new Error(`API Status ${response.status}`));
                                     }
                                 } catch (e) {
-                                    console.error('Error parsing response:', e, response.responseText);
                                     reject(new Error('Parse Error'));
                                 }
                             },
-                            onerror: (error) => {
-                                console.error('API Request Network Error:', error);
-                                reject(new Error('Network Error'));
-                            },
-                            ontimeout: () => {
-                                console.warn('API Request Timeout for batch:', appIds);
-                                reject(new Error('Timeout'));
-                            }
+                            onerror: () => reject(new Error('Network Error')),
+                            ontimeout: () => reject(new Error('Timeout'))
                         });
                     });
                 } catch (error) {
                     if (retries > 0) {
-                        console.log(`Retrying API request for batch (Retries left: ${retries})...`);
                         await new Promise(resolve => setTimeout(resolve, API_RETRY_DELAY));
-                        return fetchBatchDetails(appIds, includeLanguages, retries - 1);
+                        return fetchSingleCountryBatch(appIds, countryCode, includeLanguages, retries - 1);
+                    }
+                    return { ok: false, items: [] };
+                }
+            }
+
+            async function fetchBatchDetails(appIds, includeLanguages = false) {
+                const usRes = await fetchSingleCountryBatch(appIds, 'US', includeLanguages);
+                if (!usRes.ok) {
+                    showErrorIndicator(`Ошибка API Steam после ${MAX_API_RETRIES + 1} попыток.`);
+                    return { ok: false, items: [] };
+                }
+                const itemsById = new Map();
+                usRes.items.forEach(item => {
+                    const id = Number(item?.appid || item?.id);
+                    if (id) itemsById.set(id, item);
+                });
+                const missingIds = appIds.filter(id => !itemsById.has(Number(id)));
+                if (missingIds.length > 0) {
+                    const ruRes = await fetchSingleCountryBatch(missingIds, 'RU', includeLanguages, 1);
+                    if (ruRes.ok) {
+                        ruRes.items.forEach(item => {
+                            const id = Number(item?.appid || item?.id);
+                            if (id && !itemsById.has(id)) itemsById.set(id, item);
+                        });
                     } else {
-                        console.error(`API request failed after multiple retries for batch:`, appIds, error);
-                        showErrorIndicator(`Ошибка API Steam после ${MAX_API_RETRIES+1} попыток.`);
-                        return [];
+                        return { ok: false, items: Array.from(itemsById.values()) };
                     }
                 }
+                return { ok: true, items: Array.from(itemsById.values()) };
             }
 
             function getWishlistReleaseInfo(releaseData) {
@@ -13491,32 +14804,45 @@ if (headerCtn) {
                 };
             }
 
+            function normalizeRuSupport(raw) {
+                const full_audio = Boolean(raw?.full_audio);
+                const subtitles = Boolean(raw?.subtitles);
+                const supported = Boolean(raw?.supported) || full_audio || subtitles;
+                return { supported, full_audio, subtitles };
+            }
+
             function getOwnedGameInfo(gameDetails) {
                 if (!gameDetails) return {
                     is_early_access: false,
-                    ru_support: {
-                        supported: false,
-                        full_audio: false,
-                        subtitles: false
-                    }
+                    hasLangData: false,
+                    ru_support: { supported: false, full_audio: false, subtitles: false }
                 };
-                const is_early_access = gameDetails.release?.is_early_access ?? false;
-                let ru_support = {
-                    supported: false,
-                    full_audio: false,
-                    subtitles: false
-                };
-                const russianLangData = gameDetails.supported_languages?.find(lang => lang.elanguage === 8);
-                if (russianLangData) {
-                    ru_support = {
-                        supported: russianLangData.supported || false,
-                        full_audio: russianLangData.full_audio || false,
-                        subtitles: russianLangData.subtitles || false
+                const is_early_access = Boolean(gameDetails.is_early_access ?? gameDetails.release?.is_early_access);
+                const langs = gameDetails.supported_languages;
+                if (!Array.isArray(langs) || langs.length === 0) {
+                    return {
+                        is_early_access,
+                        hasLangData: false,
+                        ru_support: { supported: false, full_audio: false, subtitles: false }
                     };
                 }
+                const ruEntries = langs.filter(lang => lang && (lang.elanguage === 8 || (typeof lang.name === 'string' && lang.name.toLowerCase() === 'russian')));
+                if (ruEntries.length === 0) {
+                    return {
+                        is_early_access,
+                        hasLangData: true,
+                        ru_support: { supported: false, full_audio: false, subtitles: false }
+                    };
+                }
+                const merged = ruEntries.reduce((acc, l) => ({
+                    supported: acc.supported || Boolean(l.supported),
+                    full_audio: acc.full_audio || Boolean(l.full_audio),
+                    subtitles: acc.subtitles || Boolean(l.subtitles)
+                }), { supported: false, full_audio: false, subtitles: false });
                 return {
                     is_early_access,
-                    ru_support
+                    hasLangData: true,
+                    ru_support: normalizeRuSupport(merged)
                 };
             }
 
@@ -13526,8 +14852,12 @@ if (headerCtn) {
                     changes.push({ type: 'ea_status', old: oldInfo.is_early_access, new: newInfo.is_early_access });
                 }
 
-                const oldSupport = oldInfo.ru_support || { supported: false, full_audio: false, subtitles: false };
-                const newSupport = newInfo.ru_support;
+                if (newInfo.hasLangData === false) {
+                    return changes;
+                }
+
+                const oldSupport = normalizeRuSupport(oldInfo.ru_support);
+                const newSupport = normalizeRuSupport(newInfo.ru_support);
 
                 const added = {
                     supported: !oldSupport.supported && newSupport.supported,
@@ -13564,196 +14894,368 @@ if (headerCtn) {
                     return;
                 }
                 updateInProgress = true;
+                const autoLockKey = SLEDILKA_PREFIX + 'autoUpdateLock';
                 $('.sledilka-refresh-btn').prop('disabled', true);
                 const refreshBtnText = $('.sledilka-refresh-btn').contents().filter(function() { return this.nodeType === 3; });
                 if (refreshBtnText.length) refreshBtnText[0].nodeValue = ' Обновить...';
 
-                const updateSettings = GM_getValue(STORAGE_KEYS.UPDATE_SETTINGS, {
+                const defaultUpdateSettings = {
                     wishlist: true,
                     library: true,
                     recheckRussian: true,
-                    recheckPartial: false
-                });
+                    recheckPartial: false,
+                    autoUpdate: false,
+                    autoUpdateIntervalHours: 24
+                };
+                const updateSettings = { ...defaultUpdateSettings, ...GM_getValue(STORAGE_KEYS.UPDATE_SETTINGS, {}) };
+
                 if (!updateSettings.wishlist && !updateSettings.library) {
                     showInfoIndicator("Не выбрано, что обновлять. Проверьте настройки (⚙️).");
                     updateInProgress = false;
+                    GM_setValue(autoLockKey, 0);
                     $('.sledilka-refresh-btn').prop('disabled', false);
-                    if(refreshBtnText.length) refreshBtnText[0].nodeValue = ' Обновить';
+                    if (refreshBtnText.length) refreshBtnText[0].nodeValue = ' Обновить';
                     return;
                 }
 
                 showLoadingIndicator("Получение списков игр...");
                 updateProgressBar(1);
                 try {
-                    const {
-                        wishlist: officialWishlistAppIds,
-                        owned: currentOwnedAppIds
-                    } = await getUserData();
+                    const userData = await getUserData();
+                    if (!userData.ok) {
+                        showErrorIndicator(`Не удалось получить списки Steam (${userData.error}). База не изменена.`);
+                        return;
+                    }
+
+                    const officialWishlistAppIds = userData.wishlist;
+                    const currentOwnedAppIds = userData.owned;
+
+                    const wishlistPreviousData = GM_getValue(STORAGE_KEYS.WISHLIST_GAME_DATA, {});
+                    const ownedPreviousData = GM_getValue(STORAGE_KEYS.OWNED_APPS_DATA, {});
+
+                    if (officialWishlistAppIds.length === 0 && currentOwnedAppIds.length === 0 && (Object.keys(wishlistPreviousData).length > 0 || Object.keys(ownedPreviousData).length > 0)) {
+                        showErrorIndicator('Steam вернул пустые списки аккаунта (возможно, вы не авторизованы в store.steampowered.com). База сохранена.');
+                        return;
+                    }
 
                     let localWishlistDb = {};
-                    try { localWishlistDb = JSON.parse(GM_getValue(UIWL_DB_KEY, "{}")); } catch(e) {}
+                    try {
+                        const rawLocalWl = GM_getValue(UIWL_DB_KEY, "{}");
+                        const parsedLocalWl = typeof rawLocalWl === 'string' ? JSON.parse(rawLocalWl) : rawLocalWl;
+                        if (parsedLocalWl && typeof parsedLocalWl === 'object' && !Array.isArray(parsedLocalWl)) localWishlistDb = parsedLocalWl;
+                    } catch (e) {}
                     const localWishlistAppIds = Object.keys(localWishlistDb).map(Number);
 
                     const currentWishlistAppIds = [...new Set([...officialWishlistAppIds, ...localWishlistAppIds])];
-
                     let allNewNotifications = [];
 
-                    if(updateSettings.wishlist) {
-                        const wishlistPreviousData = GM_getValue(STORAGE_KEYS.WISHLIST_GAME_DATA, {});
-                        const currentWishlistDataToSave = { ...wishlistPreviousData };
-                        const currentWishlistAppIdSet = new Set(currentWishlistAppIds);
+                    if (updateSettings.wishlist) {
+                        const prevOfficialCount = Object.keys(wishlistPreviousData).filter(id => !localWishlistDb[id]).length;
+                        if (officialWishlistAppIds.length === 0 && prevOfficialCount > 5 && currentOwnedAppIds.length === 0) {
+                            showErrorIndicator('Пропущено обновление желаемого: пустой ответ авторизации.');
+                        } else {
+                            const currentWishlistDataToSave = { ...wishlistPreviousData };
+                            const currentWishlistAppIdSet = new Set(currentWishlistAppIds);
 
-                        const previouslyTrackedAppIds = Object.keys(wishlistPreviousData).map(id => parseInt(id, 10));
-                        const removedAppIds = previouslyTrackedAppIds.filter(appid => !currentWishlistAppIdSet.has(appid));
-                        removedAppIds.forEach(appid => {
-                            delete currentWishlistDataToSave[String(appid)];
-                        });
-
-                        showLoadingIndicator(`Загрузка данных для ${currentWishlistAppIds.length} игр из желаемого...`);
-                        updateProgressBar(5);
-
-                        if (currentWishlistAppIds.length > 0) {
-                            const wishlistDetails = await fetchGameDetails(currentWishlistAppIds, true);
-                            updateProgressBar(25);
-
-                            wishlistDetails.forEach(game => {
-                                if (!game || !game.appid) return;
-                                const appid = game.appid;
-                                const prevGame = wishlistPreviousData[appid];
-                                const currentRelease = getWishlistReleaseInfo(game.release);
-                                const currentGameInfo = getOwnedGameInfo(game);
-
-                                const has_demo = !!(game.related_items?.demo_appid || game.related_items?.demos || game.related_items?.standalone_demos || game.related_items?.standalone_demo_appid);
-                                const has_playtest = !!(game.related_items?.playtests);
-
-                                const isLocal = !!localWishlistDb[appid] && !officialWishlistAppIds.includes(appid);
-                                const notifSource = isLocal ? 'local_wishlist' : 'wishlist';
-
-                                currentWishlistDataToSave[appid] = {
-                                    name: game.name,
-                                    rawRelease: game.release,
-                                    releaseInfo: currentRelease,
-                                    header: game.assets?.header || null,
-                                    is_early_access: currentGameInfo.is_early_access,
-                                    ru_support: currentGameInfo.ru_support,
-                                    has_demo: has_demo,
-                                    has_playtest: has_playtest
-                                };
-
-                                if (prevGame) {
-                                    if (currentRelease.date !== prevGame.releaseInfo?.date || currentRelease.type !== prevGame.releaseInfo?.type || currentRelease.displayType !== prevGame.releaseInfo?.displayType) {
-                                        allNewNotifications.push({ source: notifSource, appid: appid, name: game.name, header: game.assets?.header, oldDate: prevGame.releaseInfo ? { value: prevGame.releaseInfo.date, displayType: prevGame.releaseInfo.displayType } : { value: 'Не указана', displayType: null }, newDate: { value: currentRelease.date, displayType: currentRelease.displayType }, timestamp: Date.now(), read: false });
-                                    }
-
-                                    const hadOldStatusData = prevGame.hasOwnProperty('is_early_access') && prevGame.hasOwnProperty('ru_support');
-                                    if (hadOldStatusData) {
-                                        const oldGameInfo = { is_early_access: prevGame.is_early_access, ru_support: prevGame.ru_support };
-                                        const statusChanges = compareOwnedGameInfo(oldGameInfo, currentGameInfo);
-                                        statusChanges.forEach(change => {
-                                            allNewNotifications.push({ source: notifSource, changeType: change.type, appid: appid, name: game.name, header: game.assets?.header, ruChangeDetails: change.type === 'ru_lang' ? change.details : undefined, timestamp: Date.now(), read: false });
-                                        });
-                                    }
-
-                                    if (prevGame.hasOwnProperty('has_demo') && prevGame.has_demo !== has_demo) {
-                                        allNewNotifications.push({
-                                            source: notifSource,
-                                            changeType: has_demo ? 'demo_added' : 'demo_removed',
-                                            appid: appid,
-                                            name: game.name,
-                                            header: game.assets?.header,
-                                            timestamp: Date.now(),
-                                            read: false
-                                        });
-                                    }
-
-                                    if (prevGame.hasOwnProperty('has_playtest') && prevGame.has_playtest !== has_playtest) {
-                                        allNewNotifications.push({
-                                            source: notifSource,
-                                            changeType: has_playtest ? 'playtest_added' : 'playtest_removed',
-                                            appid: appid,
-                                            name: game.name,
-                                            header: game.assets?.header,
-                                            timestamp: Date.now(),
-                                            read: false
-                                        });
-                                    }
-                                }
+                            const previouslyTrackedAppIds = Object.keys(wishlistPreviousData).map(id => parseInt(id, 10));
+                            const removedAppIds = previouslyTrackedAppIds.filter(appid => !currentWishlistAppIdSet.has(appid));
+                            removedAppIds.forEach(appid => {
+                                delete currentWishlistDataToSave[String(appid)];
                             });
-                        }
-                        GM_setValue(STORAGE_KEYS.WISHLIST_GAME_DATA, currentWishlistDataToSave);
-                        GM_setValue(STORAGE_KEYS.LAST_UPDATE_WISHLIST, Date.now());
-                    }
 
-                    if(updateSettings.library) {
-                        const ownedPreviousData = GM_getValue(STORAGE_KEYS.OWNED_APPS_DATA, {});
-                        const ownedCheckedSet = new Set(GM_getValue(STORAGE_KEYS.OWNED_CHECKED_V2, []));
-                        const currentOwnedDataToSave = { ...ownedPreviousData };
+                            showLoadingIndicator(`Загрузка данных для ${currentWishlistAppIds.length} игр из желаемого...`);
+                            updateProgressBar(5);
 
-                        let appsToCheckInLibrary = currentOwnedAppIds.filter(appid => !ownedCheckedSet.has(appid));
+                            if (currentWishlistAppIds.length > 0) {
+                                const wishlistResult = await fetchGameDetails(currentWishlistAppIds, true);
+                                updateProgressBar(25);
+                                const returnedWishlistIds = new Set();
 
-                        if (!updateSettings.recheckRussian) {
-                            appsToCheckInLibrary = appsToCheckInLibrary.filter(appid => {
-                                const prevData = ownedPreviousData[appid];
-                                if (!prevData || !prevData.ru_support) {
-                                    return true;
-                                }
+                                wishlistResult.items.forEach(game => {
+                                    if (!game) return;
+                                    const appid = game.appid || game.id;
+                                    if (!appid) return;
+                                    returnedWishlistIds.add(appid);
 
-                                const hasFullSupport = prevData.ru_support.supported && prevData.ru_support.full_audio && prevData.ru_support.subtitles;
-                                const hasAnySupport = prevData.ru_support.supported || prevData.ru_support.full_audio || prevData.ru_support.subtitles;
+                                    const prevGame = wishlistPreviousData[appid];
+                                    const isLocal = !!localWishlistDb[appid] && !officialWishlistAppIds.includes(appid);
+                                    const notifSource = isLocal ? 'local_wishlist' : 'wishlist';
+                                    const isUnavailable = game.visible === false || (game.success !== undefined && game.success !== 1);
 
-                                if (updateSettings.recheckPartial) {
-                                    return !hasFullSupport;
-                                } else {
-                                    return !hasAnySupport;
-                                }
-                            });
-                        }
+                                    if (isUnavailable) {
+                                        const preservedName = prevGame?.name || useUnescapeHtml(game.name) || localWishlistDb[appid]?.name || `Игра #${appid}`;
+                                        const preservedHeader = useResolveSteamAssetUrl(game.assets, 'apps', appid, 'header') || prevGame?.header || null;
+                                        if (prevGame && !prevGame.isUnavailable) {
+                                            allNewNotifications.push({
+                                                source: notifSource,
+                                                changeType: 'delisted',
+                                                appid,
+                                                name: preservedName,
+                                                header: preservedHeader,
+                                                timestamp: Date.now(),
+                                                read: false
+                                            });
+                                        }
+                                        currentWishlistDataToSave[appid] = {
+                                            ...(prevGame || {}),
+                                            name: preservedName,
+                                            header: preservedHeader,
+                                            isUnavailable: true
+                                        };
+                                        return;
+                                    }
 
-                        const totalOwnedToCheck = appsToCheckInLibrary.length;
-                        showLoadingIndicator(`Проверка ${totalOwnedToCheck} игр из библиотеки...`);
-
-                        if (totalOwnedToCheck > 0) {
-                            for (let i = 0; i < totalOwnedToCheck; i += BATCH_SIZE) {
-                                const batch = appsToCheckInLibrary.slice(i, i + BATCH_SIZE);
-                                const progress = 50 + Math.round(((i) / (totalOwnedToCheck || 1)) * 50);
-                                updateProgressBar(progress);
-                                showLoadingIndicator(`Проверка библиотеки... (${i}/${totalOwnedToCheck})`);
-                                const details = await fetchGameDetails(batch, true);
-                                details.forEach(game => {
-                                    if (!game || !game.appid) return;
-                                    const appid = game.appid;
-                                    if (game.type !== 0 || game.visible === false) { ownedCheckedSet.add(appid); delete currentOwnedDataToSave[appid]; return; }
-                                    const name = game.name || ownedPreviousData[appid]?.name || `Игра #${appid}`;
-                                    if (!name || name.trim() === '' || name === `Игра #${appid}`) { ownedCheckedSet.add(appid); delete currentOwnedDataToSave[appid]; return; }
-
-                                    const prevGameData = ownedPreviousData[appid];
+                                    const currentRelease = getWishlistReleaseInfo(game.release);
                                     const currentGameInfo = getOwnedGameInfo(game);
-                                    currentOwnedDataToSave[appid] = { name: name, ...currentGameInfo };
+                                    const effectiveRu = currentGameInfo.hasLangData
+                                        ? currentGameInfo.ru_support
+                                        : (prevGame?.ru_support || { supported: false, full_audio: false, subtitles: false });
+                                    const has_demo = useHasNonEmpty(game.related_items?.demo_appid) || useHasNonEmpty(game.related_items?.demos) || useHasNonEmpty(game.related_items?.standalone_demos) || useHasNonEmpty(game.related_items?.standalone_demo_appid);
+                                    const has_playtest = useHasNonEmpty(game.related_items?.playtests);
+                                    const currentName = useUnescapeHtml(game.name) || prevGame?.name || `Игра #${appid}`;
+                                    const currentHeader = useResolveSteamAssetUrl(game.assets, 'apps', appid, 'header') || prevGame?.header || null;
 
-                                    if (prevGameData) {
-                                        const hadOldStatusData = prevGameData.hasOwnProperty('is_early_access') && prevGameData.hasOwnProperty('ru_support');
-                                        if(hadOldStatusData) {
-                                            const detectedChanges = compareOwnedGameInfo(prevGameData, currentGameInfo);
-                                            detectedChanges.forEach(change => allNewNotifications.push({ source: 'library', changeType: change.type, appid: appid, name: name, header: game.assets?.header, ruChangeDetails: change.type === 'ru_lang' ? change.details : undefined, timestamp: Date.now(), read: false }));
+                                    currentWishlistDataToSave[appid] = {
+                                        name: currentName,
+                                        rawRelease: game.release,
+                                        releaseInfo: currentRelease,
+                                        header: currentHeader,
+                                        is_early_access: currentGameInfo.is_early_access,
+                                        ru_support: effectiveRu,
+                                        has_demo,
+                                        has_playtest,
+                                        isUnavailable: false
+                                    };
+
+                                    if (prevGame) {
+                                        if (prevGame.isUnavailable) {
+                                            allNewNotifications.push({
+                                                source: notifSource,
+                                                changeType: 'relisted',
+                                                appid,
+                                                name: currentName,
+                                                header: currentHeader,
+                                                timestamp: Date.now(),
+                                                read: false
+                                            });
+                                        }
+
+                                        if (prevGame.releaseInfo && (currentRelease.date !== prevGame.releaseInfo.date || currentRelease.type !== prevGame.releaseInfo.type || currentRelease.displayType !== prevGame.releaseInfo.displayType)) {
+                                            allNewNotifications.push({ source: notifSource, appid, name: currentName, header: currentHeader, oldDate: { value: prevGame.releaseInfo.date, displayType: prevGame.releaseInfo.displayType }, newDate: { value: currentRelease.date, displayType: currentRelease.displayType }, timestamp: Date.now(), read: false });
+                                        }
+
+                                        const hadOldStatusData = prevGame.hasOwnProperty('is_early_access') && prevGame.hasOwnProperty('ru_support');
+                                        if (hadOldStatusData) {
+                                            const oldGameInfo = { is_early_access: prevGame.is_early_access, ru_support: prevGame.ru_support };
+                                            const statusChanges = compareOwnedGameInfo(oldGameInfo, currentGameInfo);
+                                            statusChanges.forEach(change => {
+                                                allNewNotifications.push({ source: notifSource, changeType: change.type, appid, name: currentName, header: currentHeader, ruChangeDetails: change.type === 'ru_lang' ? change.details : undefined, timestamp: Date.now(), read: false });
+                                            });
+                                        }
+
+                                        if (prevGame.hasOwnProperty('has_demo') && prevGame.has_demo !== has_demo) {
+                                            allNewNotifications.push({
+                                                source: notifSource,
+                                                changeType: has_demo ? 'demo_added' : 'demo_removed',
+                                                appid,
+                                                name: currentName,
+                                                header: currentHeader,
+                                                timestamp: Date.now(),
+                                                read: false
+                                            });
+                                        }
+
+                                        if (prevGame.hasOwnProperty('has_playtest') && prevGame.has_playtest !== has_playtest) {
+                                            allNewNotifications.push({
+                                                source: notifSource,
+                                                changeType: has_playtest ? 'playtest_added' : 'playtest_removed',
+                                                appid,
+                                                name: currentName,
+                                                header: currentHeader,
+                                                timestamp: Date.now(),
+                                                read: false
+                                            });
+                                        }
+                                    }
+                                });
+
+                                currentWishlistAppIds.forEach(appid => {
+                                    if (wishlistResult.succeededRequestedIds.has(appid) && !returnedWishlistIds.has(appid)) {
+                                        const prevGame = wishlistPreviousData[appid];
+                                        if (prevGame && !prevGame.isUnavailable) {
+                                            const isLocal = !!localWishlistDb[appid] && !officialWishlistAppIds.includes(appid);
+                                            const notifSource = isLocal ? 'local_wishlist' : 'wishlist';
+                                            allNewNotifications.push({
+                                                source: notifSource,
+                                                changeType: 'delisted',
+                                                appid,
+                                                name: prevGame.name || `Игра #${appid}`,
+                                                header: prevGame.header || null,
+                                                timestamp: Date.now(),
+                                                read: false
+                                            });
+                                            currentWishlistDataToSave[appid] = { ...prevGame, isUnavailable: true };
                                         }
                                     }
                                 });
                             }
+                            GM_setValue(STORAGE_KEYS.WISHLIST_GAME_DATA, currentWishlistDataToSave);
+                            GM_setValue(STORAGE_KEYS.LAST_UPDATE_WISHLIST, Date.now());
                         }
-                        const currentOwnedAppIdSet = new Set(currentOwnedAppIds);
-                        const previouslyTrackedAppIds = Object.keys(ownedPreviousData).map(id => parseInt(id, 10));
-                        const removedAppIds = previouslyTrackedAppIds.filter(appid => !currentOwnedAppIdSet.has(appid));
-                        removedAppIds.forEach(appid => { delete currentOwnedDataToSave[appid]; ownedCheckedSet.delete(appid); });
+                    }
 
-                        GM_setValue(STORAGE_KEYS.OWNED_APPS_DATA, currentOwnedDataToSave);
-                        GM_setValue(STORAGE_KEYS.OWNED_CHECKED_V2, Array.from(ownedCheckedSet));
-                        GM_setValue(STORAGE_KEYS.LAST_UPDATE_LIBRARY, Date.now());
+                    if (updateSettings.library) {
+                        if (currentOwnedAppIds.length === 0 && Object.keys(ownedPreviousData).length > 0) {
+                            showErrorIndicator('Пропущено обновление библиотеки: пустой список игр. База сохранена.');
+                        } else {
+                            const ownedCheckedSet = new Set(GM_getValue(STORAGE_KEYS.OWNED_CHECKED_V2, []));
+                            const currentOwnedDataToSave = { ...ownedPreviousData };
+
+                            let appsToCheckInLibrary = currentOwnedAppIds.filter(appid => !ownedCheckedSet.has(appid));
+
+                            if (!updateSettings.recheckRussian) {
+                                appsToCheckInLibrary = appsToCheckInLibrary.filter(appid => {
+                                    const prevData = ownedPreviousData[appid];
+                                    if (!prevData || prevData.isUnavailable || !prevData.ru_support) return true;
+                                    const hasFullSupport = prevData.ru_support.supported && prevData.ru_support.full_audio && prevData.ru_support.subtitles;
+                                    const hasAnySupport = prevData.ru_support.supported || prevData.ru_support.full_audio || prevData.ru_support.subtitles;
+                                    return updateSettings.recheckPartial ? !hasFullSupport : !hasAnySupport;
+                                });
+                            }
+
+                            const totalOwnedToCheck = appsToCheckInLibrary.length;
+                            showLoadingIndicator(`Проверка ${totalOwnedToCheck} игр из библиотеки...`);
+
+                            if (totalOwnedToCheck > 0) {
+                                for (let i = 0; i < totalOwnedToCheck; i += BATCH_SIZE) {
+                                    const batch = appsToCheckInLibrary.slice(i, i + BATCH_SIZE);
+                                    const progress = 50 + Math.round((i / (totalOwnedToCheck || 1)) * 50);
+                                    updateProgressBar(progress);
+                                    showLoadingIndicator(`Проверка библиотеки... (${i}/${totalOwnedToCheck})`);
+
+                                    const batchRes = await fetchBatchDetails(batch, true);
+                                    if (!batchRes.ok) {
+                                        await new Promise(resolve => setTimeout(resolve, 500));
+                                        continue;
+                                    }
+
+                                    const returnedBatchIds = new Set();
+
+                                    batchRes.items.forEach(game => {
+                                        if (!game) return;
+                                        const appid = game.appid || game.id;
+                                        if (!appid) return;
+                                        returnedBatchIds.add(appid);
+
+                                        const prevGameData = ownedPreviousData[appid];
+
+                                        if (game.type !== undefined && game.type !== 0) {
+                                            ownedCheckedSet.add(appid);
+                                            delete currentOwnedDataToSave[appid];
+                                            return;
+                                        }
+
+                                        const isUnavailable = game.visible === false || (game.success !== undefined && game.success !== 1);
+                                        if (isUnavailable) {
+                                            if (prevGameData) {
+                                                if (!prevGameData.isUnavailable) {
+                                                    allNewNotifications.push({
+                                                        source: 'library',
+                                                        changeType: 'delisted',
+                                                        appid,
+                                                        name: prevGameData.name || useUnescapeHtml(game.name) || `Игра #${appid}`,
+                                                        header: useResolveSteamAssetUrl(game.assets, 'apps', appid, 'header') || prevGameData.header || null,
+                                                        timestamp: Date.now(),
+                                                        read: false
+                                                    });
+                                                }
+                                                currentOwnedDataToSave[appid] = { ...prevGameData, isUnavailable: true };
+                                            } else {
+                                                ownedCheckedSet.add(appid);
+                                            }
+                                            return;
+                                        }
+
+                                        const name = useUnescapeHtml(game.name) || prevGameData?.name || '';
+                                        if (!name || name.trim() === '') {
+                                            ownedCheckedSet.add(appid);
+                                            delete currentOwnedDataToSave[appid];
+                                            return;
+                                        }
+
+                                        const currentHeader = useResolveSteamAssetUrl(game.assets, 'apps', appid, 'header') || prevGameData?.header || null;
+                                        const currentGameInfo = getOwnedGameInfo(game);
+                                        const effectiveOwnedRu = currentGameInfo.hasLangData
+                                            ? currentGameInfo.ru_support
+                                            : (prevGameData?.ru_support || { supported: false, full_audio: false, subtitles: false });
+                                        currentOwnedDataToSave[appid] = { name, header: currentHeader, is_early_access: currentGameInfo.is_early_access, ru_support: effectiveOwnedRu, isUnavailable: false };
+
+                                        if (prevGameData) {
+                                            if (prevGameData.isUnavailable) {
+                                                allNewNotifications.push({
+                                                    source: 'library',
+                                                    changeType: 'relisted',
+                                                    appid,
+                                                    name,
+                                                    header: currentHeader,
+                                                    timestamp: Date.now(),
+                                                    read: false
+                                                });
+                                            }
+                                            const hadOldStatusData = prevGameData.hasOwnProperty('is_early_access') && prevGameData.hasOwnProperty('ru_support');
+                                            if (hadOldStatusData) {
+                                                const detectedChanges = compareOwnedGameInfo(prevGameData, currentGameInfo);
+                                                detectedChanges.forEach(change => allNewNotifications.push({
+                                                    source: 'library',
+                                                    changeType: change.type,
+                                                    appid,
+                                                    name,
+                                                    header: currentHeader,
+                                                    ruChangeDetails: change.type === 'ru_lang' ? change.details : undefined,
+                                                    timestamp: Date.now(),
+                                                    read: false
+                                                }));
+                                            }
+                                        }
+                                    });
+
+                                    batch.forEach(appid => {
+                                        if (!returnedBatchIds.has(appid)) {
+                                            const prevGameData = ownedPreviousData[appid];
+                                            if (prevGameData && !prevGameData.isUnavailable) {
+                                                allNewNotifications.push({
+                                                    source: 'library',
+                                                    changeType: 'delisted',
+                                                    appid,
+                                                    name: prevGameData.name || `Игра #${appid}`,
+                                                    header: prevGameData.header || null,
+                                                    timestamp: Date.now(),
+                                                    read: false
+                                                });
+                                                currentOwnedDataToSave[appid] = { ...prevGameData, isUnavailable: true };
+                                            }
+                                        }
+                                    });
+
+                                    await new Promise(resolve => setTimeout(resolve, 300));
+                                }
+                            }
+
+                            const currentOwnedAppIdSet = new Set(currentOwnedAppIds);
+                            const previouslyTrackedAppIds = Object.keys(ownedPreviousData).map(id => parseInt(id, 10));
+                            const removedAppIds = previouslyTrackedAppIds.filter(appid => !currentOwnedAppIdSet.has(appid));
+                            removedAppIds.forEach(appid => { delete currentOwnedDataToSave[appid]; ownedCheckedSet.delete(appid); });
+
+                            GM_setValue(STORAGE_KEYS.OWNED_APPS_DATA, currentOwnedDataToSave);
+                            GM_setValue(STORAGE_KEYS.OWNED_CHECKED_V2, Array.from(ownedCheckedSet));
+                            GM_setValue(STORAGE_KEYS.LAST_UPDATE_LIBRARY, Date.now());
+                        }
                     }
 
                     if (allNewNotifications.length > 0) {
                         notifications = [...allNewNotifications, ...notifications];
                         notifications.sort((a, b) => b.timestamp - a.timestamp);
-                        notifications = notifications.slice(0, 500);
+                        notifications = notifications.slice(0, 1000);
                         GM_setValue(STORAGE_KEYS.NOTIFICATIONS, notifications);
                     }
 
@@ -13764,13 +15266,13 @@ if (headerCtn) {
                     updateProgressBar(100);
                     showInfoIndicator(`Обновление завершено. Новых уведомлений: ${allNewNotifications.length}.`);
                 } catch (e) {
-                    console.error('Ошибка при обновлении данных:', e);
                     showErrorIndicator(`Ошибка обновления: ${e.message || 'Неизвестная ошибка'}`);
                     updateStatusIndicator();
                 } finally {
                     updateInProgress = false;
-                     $('.sledilka-refresh-btn').prop('disabled', false);
-                    if(refreshBtnText.length) refreshBtnText[0].nodeValue = ' Обновить';
+                    GM_setValue(autoLockKey, 0);
+                    $('.sledilka-refresh-btn').prop('disabled', false);
+                    if (refreshBtnText.length) refreshBtnText[0].nodeValue = ' Обновить';
                     setTimeout(() => updateProgressBar(0), 500);
                 }
             }
@@ -13794,25 +15296,14 @@ if (headerCtn) {
                                     transition: background 0.2s ease;
                                 }
                                 .calendar-filters button:hover { background: rgba(40, 60, 80, 0.9); }
-
                                 .select-wrapper { position: relative; }
-
                                 .select-wrapper::after {
-                                    content: '▼';
-                                    font-size: 10px;
-                                    color: #c6d4df;
-                                    position: absolute;
-                                    right: 10px;
-                                    top: 50%;
-                                    transform: translateY(-50%);
-                                    pointer-events: none;
+                                    content: '▼'; font-size: 10px; color: #c6d4df; position: absolute;
+                                    right: 10px; top: 50%; transform: translateY(-50%); pointer-events: none;
                                 }
-
                                 .calendar-filters select {
                                     background: #171a21; color: #c6d4df; border: 1px solid #2a475e; border-radius: 2px; padding: 5px 28px 5px 8px; font-size: 13px;
-                                    -webkit-appearance: none;
-                                    -moz-appearance: none;
-                                    appearance: none;
+                                    -webkit-appearance: none; -moz-appearance: none; appearance: none;
                                 }
                                 .calendar-filters select:focus { border-color: #67c1f5; outline: none; }
                             </style>
@@ -13828,34 +15319,42 @@ if (headerCtn) {
                                     <button id="calendarApplyBtn" title="Применить выбранный год и/или месяц как точку отсчёта">Применить</button>
                                     <button id="calendarShowAllBtn" title="Показать все игры, включая давно вышедшие">Всё</button>
                                     <button id="calendarResetBtn" title="Сбросить к стандартному виду (текущий и будущие месяцы)">Сброс</button>
+                                    <button id="calendarExportIcsBtn" title="Экспортировать видимые релизы в файл .ics">Экспорт .ics</button>
                                 </div>
                                 <div class="calendar-close">×</div>
                             </div>
                             <div class="calendar-content"></div>
                         </div>`);
 
+                const closeCalendar = () => {
+                    wtmodal.remove();
+                    $(document).off('click', clickHandler);
+                    $(document).off('keydown', escHandler);
+                };
                 const clickHandler = (e) => {
-                    if (!$(e.target).closest('.calendar-wtmodal').length) {
-                        wtmodal.remove();
-                        $(document).off('click', clickHandler);
-                    }
+                    if (!$(e.target).closest('.calendar-wtmodal').length) closeCalendar();
+                };
+                const escHandler = (e) => {
+                    if (e.key === 'Escape') closeCalendar();
                 };
 
                 wtmodal.find('.calendar-close').click((e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    wtmodal.remove();
-                    $(document).off('click', clickHandler);
+                    closeCalendar();
                 });
 
                 wtmodal.click(e => e.stopPropagation());
                 $(document).on('click', clickHandler);
+                $(document).on('keydown', escHandler);
                 $('body').append(wtmodal);
                 wtmodal.addClass('active');
 
                 let visibleMonthsCount = 3;
+                let currentFilterOptions = {};
 
                 const renderCalendar = (options = {}) => {
+                    currentFilterOptions = options;
                     const { startYear = null, startMonth = null, showAll = false } = options;
                     const monthsData = getGamesByMonths(gameData, { startYear, startMonth, showAll });
                     const content = wtmodal.find('.calendar-content').empty();
@@ -13892,8 +15391,9 @@ if (headerCtn) {
                                 const dayElement = $(`<div class="calendar-day"> <div class="day-number">${day}</div> </div>`);
                                 dayGames.sort((a, b) => a.name.localeCompare(b.name)).forEach(game => {
                                     const isApproximate = ['date_month', 'date_quarter', 'date_year'].includes(game.releaseInfo.displayType);
-                                    const imageUrl = game.header ? `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${game.appid}/${game.header}` : `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${game.appid}/header.jpg`;
-                                    const gameElement = $(`<a href="https://store.steampowered.com/app/${game.appid}" target="_blank" class="calendar-game ${isApproximate ? 'calendar-game-approximate wt-tooltip' : ''}"> <img src="${imageUrl}" class="calendar-game-image" loading="lazy" onerror="this.onerror=null; this.src='https://i.imgur.com/yF0hawg.jpeg'; this.style.objectFit='contain';"> <div class="calendar-game-title">${game.name}</div> ${isApproximate ? `<div class="wt-tooltiptext">Приблизительная дата: ${getApproximateDateText(game.releaseInfo)}</div>` : ''} </a>`);
+                                    const imageUrl = useResolveStoredHeaderUrl(game.appid, game.header);
+                                    const safeGameName = escapeHtmlSledilka(useUnescapeHtml(game.name || `Игра #${game.appid}`));
+                                    const gameElement = $(`<a href="https://store.steampowered.com/app/${game.appid}" target="_blank" class="calendar-game ${isApproximate ? 'calendar-game-approximate wt-tooltip' : ''}"> <img src="${escapeHtmlSledilka(imageUrl)}" class="calendar-game-image" loading="lazy" onerror="this.onerror=null; this.src='https://i.imgur.com/yF0hawg.jpeg'; this.style.objectFit='contain';"> <div class="calendar-game-title">${safeGameName}</div> ${isApproximate ? `<div class="wt-tooltiptext">Приблизительная дата: ${escapeHtmlSledilka(getApproximateDateText(game.releaseInfo))}</div>` : ''} </a>`);
                                     dayElement.append(gameElement);
                                 });
                                 grid.append(dayElement);
@@ -13934,6 +15434,65 @@ if (headerCtn) {
                 wtmodal.find('#calendarResetBtn').on('click', () => {
                     wtmodal.find('select').val('');
                     renderCalendar();
+                });
+
+                wtmodal.find('#calendarExportIcsBtn').on('click', () => {
+                    const monthsData = getGamesByMonths(gameData, currentFilterOptions);
+                    const gamesToExport = monthsData.flatMap(m => m.games);
+                    if (gamesToExport.length === 0) {
+                        alert('Нет игр с датами релиза для экспорта.');
+                        return;
+                    }
+
+                    const escapeIcs = (str) => String(str || '')
+                        .replace(/\\/g, '\\\\')
+                        .replace(/\r?\n/g, '\\n')
+                        .replace(/,/g, '\\,')
+                        .replace(/;/g, '\\;');
+
+                    const fmtYmd = (d) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+                    const nowUtc = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+
+                    const lines = [
+                        'BEGIN:VCALENDAR',
+                        'VERSION:2.0',
+                        'PRODID:-//Ultimate Steam Enhancer//Sledilka//RU',
+                        'CALSCALE:GREGORIAN',
+                        'METHOD:PUBLISH'
+                    ];
+
+                    gamesToExport.forEach(game => {
+                        const start = game.releaseDate;
+                        const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1);
+                        const isApproximate = ['date_month', 'date_quarter', 'date_year'].includes(game.releaseInfo?.displayType);
+                        const summary = isApproximate ? `${game.name} (приблизительно)` : game.name;
+                        const steamUrl = `https://store.steampowered.com/app/${game.appid}`;
+                        const desc = isApproximate
+                            ? `Приблизительная дата выхода: ${getApproximateDateText(game.releaseInfo)}. Страница Steam: ${steamUrl}`
+                            : `Релиз в Steam: ${steamUrl}`;
+
+                        lines.push('BEGIN:VEVENT');
+                        lines.push(`UID:use-steam-${game.appid}@steampowered.com`);
+                        lines.push(`DTSTAMP:${nowUtc}`);
+                        lines.push(`DTSTART;VALUE=DATE:${fmtYmd(start)}`);
+                        lines.push(`DTEND;VALUE=DATE:${fmtYmd(end)}`);
+                        lines.push(`SUMMARY:${escapeIcs(summary)}`);
+                        lines.push(`DESCRIPTION:${escapeIcs(desc)}`);
+                        lines.push(`URL:${steamUrl}`);
+                        lines.push('END:VEVENT');
+                    });
+
+                    lines.push('END:VCALENDAR');
+
+                    const blob = new Blob([lines.join('\r\n')], { type: 'text/calendar;charset=utf-8' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `Steam_Release_Calendar_${new Date().toISOString().slice(0, 10)}.ics`;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
                 });
 
                 renderCalendar();
@@ -14022,23 +15581,34 @@ if (headerCtn) {
                         modal.hide();
                     }
                 });
+                $(document).off('keydown.sledilkaStorage').on('keydown.sledilkaStorage', (e) => {
+                    if (e.key === 'Escape' && modal.is(':visible')) modal.hide();
+                });
                 $('#clearWishlistDataBtn').off('click').on('click', () => {
                     if (confirm("Вы уверены, что хотите удалить сохраненные данные для Списка желаемого?\nЭто приведет к повторному сканированию при следующем обновлении.")) {
                         GM_deleteValue(STORAGE_KEYS.WISHLIST_GAME_DATA);
-                        notifications = notifications.filter(n => !n.source || n.source !== 'wishlist');
+                        GM_setValue(STORAGE_KEYS.LAST_UPDATE_WISHLIST, 0);
+                        notifications = notifications.filter(n => n.source !== 'wishlist' && n.source !== 'local_wishlist');
                         GM_setValue(STORAGE_KEYS.NOTIFICATIONS, notifications);
                         alert("Данные списка желаемого очищены.");
                         modal.hide();
                         updateNotificationPanel();
                         updateBadge();
+                        updateStatusIndicator();
                     }
                 });
                 $('#clearOwnedDataBtn').off('click').on('click', () => {
                     if (confirm("Вы уверены, что хотите удалить сохраненные данные для Библиотеки?\nЭто приведет к ПОЛНОМУ ПОВТОРНОМУ сканированию вашей библиотеки при следующем обновлении, что может занять время.")) {
                         GM_deleteValue(STORAGE_KEYS.OWNED_APPS_DATA);
                         GM_deleteValue(STORAGE_KEYS.OWNED_CHECKED_V2);
+                        GM_setValue(STORAGE_KEYS.LAST_UPDATE_LIBRARY, 0);
+                        notifications = notifications.filter(n => n.source !== 'library');
+                        GM_setValue(STORAGE_KEYS.NOTIFICATIONS, notifications);
                         alert("Данные Библиотеки очищены. Потребуется повторное сканирование.");
                         modal.hide();
+                        updateNotificationPanel();
+                        updateBadge();
+                        updateStatusIndicator();
                     }
                 });
             }
@@ -14047,6 +15617,27 @@ if (headerCtn) {
                 createSledilkaUI();
                 updateStatusIndicator();
                 setupMutationObserver(document.getElementById('global_actions'));
+
+                const updateSettings = GM_getValue(STORAGE_KEYS.UPDATE_SETTINGS, {});
+                if (updateSettings.autoUpdate && (updateSettings.wishlist || updateSettings.library)) {
+                    const intervalMs = (Number(updateSettings.autoUpdateIntervalHours) || 24) * MILLISECONDS_IN_HOUR;
+                    const now = Date.now();
+                    const needWishlist = updateSettings.wishlist && (now - GM_getValue(STORAGE_KEYS.LAST_UPDATE_WISHLIST, 0) >= intervalMs);
+                    const needLibrary = updateSettings.library && (now - GM_getValue(STORAGE_KEYS.LAST_UPDATE_LIBRARY, 0) >= intervalMs);
+
+                    if (needWishlist || needLibrary) {
+                        const autoLockKey = SLEDILKA_PREFIX + 'autoUpdateLock';
+                        const lastLock = GM_getValue(autoLockKey, 0);
+                        if (now - lastLock > 5 * 60 * 1000) {
+                            GM_setValue(autoLockKey, now);
+                            setTimeout(() => {
+                                if (!updateInProgress) {
+                                    updateData();
+                                }
+                            }, 4000);
+                        }
+                    }
+                }
             }
             if (typeof $ !== 'undefined') {
                 $(document).ready(initialize);
@@ -14068,7 +15659,7 @@ if (headerCtn) {
 
             const WGH_API_URL = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1";
             const WGH_CURRENCY_API_URL = 'https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/';
-            const WGH_BATCH_SIZE = 200;
+            const WGH_BATCH_SIZE = 150;
             const WGH_INITIAL_DELAY_MS = 500;
             const WGH_REQUEST_TIMEOUT_MS = 20000;
             const WGH_GIFT_PRICE_DIFF_THRESHOLD = 0.15;
@@ -14149,10 +15740,19 @@ if (headerCtn) {
                 46: { strSymbol: "Ft", bSuffixSymbol: true, bSpaceForSymbol: true }, 47: { strSymbol: "lei", bSuffixSymbol: true, bSpaceForSymbol: true }
             };
 
+            function wgh_escapeHtml(str) {
+                return String(str ?? '')
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;')
+                    .replace(/'/g, '&#39;');
+            }
+
             function wgh_formatSteamPrice(priceInCents, currencyCode) {
                 const defaultRules = { strSymbol: "", bSuffixSymbol: false, bSpaceForSymbol: false, bWholeUnitsOnly: false, strDecimalSymbol: ".", strThousandsSeparator: "," };
                 const rules = { ...defaultRules, ...(SteamCurrencyRules[currencyCode] || {}) };
-                let price = priceInCents;
+                let price = Math.round(priceInCents);
                 const isNegative = price < 0;
                 if (isNegative) price = -price;
                 const dropDecimals = rules.bWholeUnitsOnly && (price % 100 === 0);
@@ -14175,7 +15775,10 @@ if (headerCtn) {
                 return rules.bSuffixSymbol ? `${minus}${formattedNumber}${space}${rules.strSymbol}` : `${minus}${rules.strSymbol}${space}${formattedNumber}`;
             }
 
-            const WGH_CURRENCY_CODE_TO_COUNTRY = Object.fromEntries(Object.entries(WGH_COUNTRY_CURRENCY_MAP).map(([country, data]) => [data.code, country]));
+            const WGH_CURRENCY_CODE_TO_COUNTRY = {
+                ...Object.fromEntries(Object.entries(WGH_COUNTRY_CURRENCY_MAP).map(([country, data]) => [data.code, country])),
+                1: 'US'
+            };
             const WGH_CURRENCY_CODE_TO_ISO = Object.fromEntries(Object.entries(WGH_COUNTRY_CURRENCY_MAP).map(([_, data]) => [data.code, data.iso]));
             const WGH_DEFAULT_SORT = { field: 'price', direction: 'asc' };
             const WGH_TAGS_CACHE_KEY = 'SteamEnhancer_TagsCache_v4_wgh';
@@ -14206,8 +15809,24 @@ if (headerCtn) {
             let wgh_filterToggleBtn, wgh_filterAccordionContainer;
             let wgh_currentFilters = GM_getValue(WGH_FILTER_STORAGE_KEY, {});
 
+            const WGH_MATRIX_CACHE_KEY = 'use_rpa_pricing_matrix_v1';
+            const WGH_MATRIX_TTL = 24 * 60 * 60 * 1000;
+
             async function wgh_fetchSteamPricingMatrix() {
                 if (wgh_steamPricingMatrices) return wgh_steamPricingMatrices;
+
+                const packMatrices = (rows) => ({
+                    valve: rows.filter(m => m.convert_method === 1),
+                    parity: rows.filter(m => m.convert_method === 2),
+                    fx: rows.filter(m => m.convert_method === 3)
+                });
+
+                const cached = GM_getValue(WGH_MATRIX_CACHE_KEY, null);
+                if (cached?.data && Array.isArray(cached.data) && cached.data.length > 0 && Date.now() - cached.timestamp < WGH_MATRIX_TTL) {
+                    wgh_steamPricingMatrices = packMatrices(cached.data);
+                    return wgh_steamPricingMatrices;
+                }
+
                 return new Promise((resolve, reject) => {
                     GM_xmlhttpRequest({
                         method: "GET",
@@ -14215,10 +15834,10 @@ if (headerCtn) {
                         timeout: 15000,
                         onload: function(response) {
                             try {
-                                const html = response.responseText;
+                                const html = response.responseText || '';
                                 let matrices = [];
                                 let searchStr = html;
-                                for(let i = 0; i < 3; i++) {
+                                for (let i = 0; i < 3; i++) {
                                     searchStr = searchStr.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
                                 }
                                 let offset = 0;
@@ -14231,7 +15850,7 @@ if (headerCtn) {
                                     let inString = false;
                                     for (let i = arrayStart; i < searchStr.length; i++) {
                                         const char = searchStr[i];
-                                        if (char === '"' && searchStr[i-1] !== '\\') inString = !inString;
+                                        if (char === '"' && searchStr[i - 1] !== '\\') inString = !inString;
                                         if (!inString) {
                                             if (char === '[') openBrackets++;
                                             else if (char === ']') {
@@ -14244,7 +15863,7 @@ if (headerCtn) {
                                         const jsonArrayStr = searchStr.substring(arrayStart, endIdx + 1);
                                         try {
                                             const arr = JSON.parse(jsonArrayStr);
-                                            if (arr.length > 0 && arr[0].usd_price !== undefined && arr[0].convert_method !== undefined) {
+                                            if (Array.isArray(arr) && arr.length > 0 && arr[0].usd_price !== undefined && arr[0].convert_method !== undefined) {
                                                 matrices = arr;
                                                 break;
                                             }
@@ -14254,19 +15873,26 @@ if (headerCtn) {
                                 }
 
                                 if (matrices.length > 0) {
-                                    wgh_steamPricingMatrices = {
-                                        valve: matrices.filter(m => m.convert_method === 1),
-                                        parity: matrices.filter(m => m.convert_method === 2),
-                                        fx: matrices.filter(m => m.convert_method === 3)
-                                    };
+                                    GM_setValue(WGH_MATRIX_CACHE_KEY, { timestamp: Date.now(), data: matrices });
+                                    wgh_steamPricingMatrices = packMatrices(matrices);
+                                    resolve(wgh_steamPricingMatrices);
+                                } else if (cached?.data?.length) {
+                                    wgh_steamPricingMatrices = packMatrices(cached.data);
                                     resolve(wgh_steamPricingMatrices);
                                 } else {
                                     reject(new Error("Не удалось извлечь матрицы из кода (RSC)."));
                                 }
-                            } catch (e) { reject(new Error("Ошибка парсера: " + e.message)); }
+                            } catch (e) {
+                                if (cached?.data?.length) {
+                                    wgh_steamPricingMatrices = packMatrices(cached.data);
+                                    resolve(wgh_steamPricingMatrices);
+                                } else {
+                                    reject(new Error("Ошибка парсера: " + e.message));
+                                }
+                            }
                         },
-                        onerror: () => reject(new Error("Сетевая ошибка (матрица Steam)")),
-                        ontimeout: () => reject(new Error("Таймаут (матрица Steam)"))
+                        onerror: () => cached?.data?.length ? resolve(wgh_steamPricingMatrices = packMatrices(cached.data)) : reject(new Error("Сетевая ошибка (матрица Steam)")),
+                        ontimeout: () => cached?.data?.length ? resolve(wgh_steamPricingMatrices = packMatrices(cached.data)) : reject(new Error("Таймаут (матрица Steam)"))
                     });
                 });
             }
@@ -14320,6 +15946,32 @@ if (headerCtn) {
                 if (cached.data && (now - cached.timestamp) < 744 * 60 * 60 * 1000) return cached.data;
 
                 try {
+                    const jsonResp = await new Promise((resolve, reject) => GM_xmlhttpRequest({
+                        method: "GET",
+                        url: "https://store.steampowered.com/tagdata/populartags/russian",
+                        timeout: 10000,
+                        onload: resolve,
+                        onerror: reject,
+                        ontimeout: reject
+                    }));
+                    if (jsonResp.status === 200 && jsonResp.responseText) {
+                        const arr = JSON.parse(jsonResp.responseText);
+                        if (Array.isArray(arr)) {
+                            const tags = {};
+                            for (const entry of arr) {
+                                const id = Number(entry?.tagid);
+                                const name = String(entry?.name || '').trim();
+                                if (!isNaN(id) && id > 0 && name) tags[String(id)] = name;
+                            }
+                            if (Object.keys(tags).length > 0) {
+                                GM_setValue(WGH_TAGS_CACHE_KEY, { data: tags, timestamp: now });
+                                return tags;
+                            }
+                        }
+                    }
+                } catch (e) {}
+
+                try {
                     const response = await new Promise((resolve, reject) => GM_xmlhttpRequest({
                         method: "GET", url: WGH_SEARCH_URL, onload: resolve, onerror: reject
                     }));
@@ -14345,16 +15997,18 @@ if (headerCtn) {
             }
 
             function wgh_addAnalyzeButton() {
+                if (document.getElementById('wghAnalyzeButton')) return true;
                 let titleBlock = document.querySelector('div.G-xGsXlx-Sw-');
                 if (!titleBlock) {
                     const allH2 = document.querySelectorAll('h2');
                     for (const h2 of allH2) {
-                        if (h2.textContent && (h2.textContent.includes('WISHLIST') || h2.textContent.includes('СПИСОК ЖЕЛАЕМОГО'))) {
+                        const upper = (h2.textContent || '').toUpperCase();
+                        if (upper.includes('WISHLIST') || upper.includes('СПИСОК ЖЕЛАЕМОГО')) {
                             titleBlock = h2.parentElement; break;
                         }
                     }
                 }
-                if (!titleBlock || document.getElementById('wghAnalyzeButton')) return;
+                if (!titleBlock) return false;
 
                 wgh_analyzeBtn = document.createElement('button');
                 wgh_analyzeBtn.id = 'wghAnalyzeButton';
@@ -14376,6 +16030,7 @@ if (headerCtn) {
                 } else {
                     titleBlock.appendChild(wgh_analyzeBtn);
                 }
+                return true;
             }
 
             function wgh_createFilterAccordion() {
@@ -14623,7 +16278,11 @@ if (headerCtn) {
                 wgh_filterToggleBtn.className = 'wghBtn';
                 wgh_filterToggleBtn.title = 'Фильтры';
                 wgh_filterToggleBtn.innerHTML = '🛠️';
-                wgh_filterToggleBtn.onclick = () => { wgh_filterAccordionContainer.style.display = wgh_filterAccordionContainer.style.display === 'none' ? 'block' : 'none'; };
+                wgh_filterToggleBtn.onclick = () => {
+                    const open = wgh_filterAccordionContainer.style.display !== 'block';
+                    wgh_filterAccordionContainer.style.display = open ? 'block' : 'none';
+                    wgh_filterToggleBtn.classList.toggle('active', open);
+                };
                 header.appendChild(wgh_filterToggleBtn);
 
                 wgh_sortButtonsContainer = document.createElement('div');
@@ -14681,26 +16340,29 @@ if (headerCtn) {
                     if (modal) { modal.style.display = 'flex'; wgh_renderTagFilters(); }
                 });
 
-                function handleEsc(event) {
-                    if (event.key === 'Escape') {
+                wgh_modal._bindEsc = () => {
+                    if (wgh_modal._escHandler) return;
+                    wgh_modal._escHandler = (event) => {
+                        if (event.key !== 'Escape' || wgh_modal.style.display !== 'block') return;
                         const descModal = document.getElementById('wghDescriptionModal');
                         const tagModal = document.getElementById('wgh-tag-filter-modal');
                         if (descModal) descModal.remove();
                         else if (tagModal && tagModal.style.display !== 'none') tagModal.style.display = 'none';
                         else wgh_hideModal();
-                    }
-                }
-                document.addEventListener('keydown', handleEsc);
-                wgh_modal._escHandler = handleEsc;
+                    };
+                    document.addEventListener('keydown', wgh_modal._escHandler);
+                };
             }
 
             function wgh_showModal() {
                 if (!wgh_modal) wgh_createModal();
+                wgh_modal._bindEsc?.();
                 wgh_updateStatus('Нажмите "Собрать данные" для анализа списка желаемого.');
                 wgh_resultsDiv.innerHTML = '';
                 wgh_gameDataStore = {};
                 wgh_hideGiftMode(true);
                 wgh_filterAccordionContainer.style.display = 'none';
+                wgh_filterToggleBtn?.classList.remove('active');
                 wgh_hideProgressBar(wgh_progressBar);
                 wgh_hideProgressBar(wgh_giftProgressBar);
                 document.body.style.overflow = 'hidden';
@@ -14788,19 +16450,34 @@ if (headerCtn) {
                     if (isVisible && filters.ratingMin !== null && gameData.reviewPercent < filters.ratingMin) isVisible = false;
                     if (isVisible && filters.ratingMax !== null && gameData.reviewPercent > filters.ratingMax) isVisible = false;
 
-                    if (isVisible && gameData.priceData) {
-                        const price = gameData.priceData.finalCents / 100;
-                        if (filters.priceMin !== null && price < filters.priceMin) isVisible = false;
-                        if (isVisible && filters.priceMax !== null && price > filters.priceMax) isVisible = false;
-                        const discount = gameData.priceData.discountPercent || 0;
-                        if (filters.discountMin !== null && discount < filters.discountMin) isVisible = false;
-                        if (isVisible && filters.discountMax !== null && discount > filters.discountMax) isVisible = false;
+                    if (isVisible && (filters.priceMin !== null || filters.priceMax !== null)) {
+                        if (gameData.priceData?.finalCents === null || gameData.priceData?.finalCents === undefined) {
+                            isVisible = false;
+                        } else {
+                            const price = gameData.priceData.finalCents / 100;
+                            if (filters.priceMin !== null && price < filters.priceMin) isVisible = false;
+                            if (isVisible && filters.priceMax !== null && price > filters.priceMax) isVisible = false;
+                        }
                     }
 
-                    if (isVisible && gameData.releaseDateTimestamp) {
-                        const itemDate = gameData.releaseDateTimestamp * 1000;
-                        if (filters.dateMin && itemDate < filters.dateMin) isVisible = false;
-                        if (isVisible && filters.dateMax && itemDate > filters.dateMax) isVisible = false;
+                    if (isVisible && (filters.discountMin !== null || filters.discountMax !== null)) {
+                        if (!gameData.priceData) {
+                            isVisible = false;
+                        } else {
+                            const discount = gameData.priceData.discountPercent || 0;
+                            if (filters.discountMin !== null && discount < filters.discountMin) isVisible = false;
+                            if (isVisible && filters.discountMax !== null && discount > filters.discountMax) isVisible = false;
+                        }
+                    }
+
+                    if (isVisible && (filters.dateMin !== null || filters.dateMax !== null)) {
+                        if (!gameData.releaseDateTimestamp) {
+                            isVisible = false;
+                        } else {
+                            const itemDate = gameData.releaseDateTimestamp * 1000;
+                            if (filters.dateMin !== null && itemDate < filters.dateMin) isVisible = false;
+                            if (isVisible && filters.dateMax !== null && itemDate > filters.dateMax) isVisible = false;
+                        }
                     }
 
                     if (isVisible && filters.lang !== 'any') {
@@ -14865,8 +16542,8 @@ if (headerCtn) {
                 wgh_updateFilterPlaceholders(visibleGamesData);
             }
 
-            function wgh_updateFilterPlaceholders() {
-                const filteredGames = Object.values(wgh_gameDataStore).filter(game => {
+            function wgh_updateFilterPlaceholders(visibleGamesData) {
+                const filteredGames = Array.isArray(visibleGamesData) ? visibleGamesData : Object.values(wgh_gameDataStore).filter(game => {
                     if (!game || !game.myData) return false;
                     const card = document.querySelector(`.wghGameCard[data-appid="${game.myData.appid}"]`);
                     return card && card.style.display !== 'none';
@@ -14978,6 +16655,7 @@ if (headerCtn) {
             }
 
             function wgh_processRrcData(targetDataField, targetCountryCode) {
+                if (!wgh_steamPricingMatrices) return;
                 const currencyInfo = WGH_COUNTRY_CURRENCY_MAP[targetCountryCode];
                 if (!currencyInfo || currencyInfo.code === 1) return;
 
@@ -14990,7 +16668,7 @@ if (headerCtn) {
                         const usPriceCents = game.usData.priceData.originalCents ?? game.usData.priceData.finalCents;
                         const targetPriceCents = targetData.priceData.originalCents ?? targetData.priceData.finalCents;
 
-                        if (usPriceCents !== null && targetPriceCents !== null) {
+                        if (usPriceCents !== null && usPriceCents > 0 && targetPriceCents !== null && targetPriceCents > 0) {
                             const actualPriceNum = targetPriceCents / 100;
 
                             const recNuanced = wgh_getRecommendedPriceCentsFromMatrix(wgh_steamPricingMatrices.valve, usPriceCents, currencyCode);
@@ -15018,24 +16696,130 @@ if (headerCtn) {
                 }
             }
 
+            function wgh_resolveMySteamId64() {
+                const appCfgEl = document.getElementById('application_config');
+                if (appCfgEl) {
+                    try {
+                        const ui = JSON.parse(appCfgEl.getAttribute('data-userinfo') || '{}');
+                        if (typeof ui?.steamid === 'string' && /^7656\d{13}$/.test(ui.steamid)) return ui.steamid;
+                        if (ui?.accountid && Number(ui.accountid) > 0) {
+                            return (76561197960265728n + BigInt(Number(ui.accountid))).toString();
+                        }
+                    } catch (e) {}
+                }
+                const cookieMatch = document.cookie.match(/(?:^|;\s*)steamLoginSecure=(7656\d{13})/);
+                return cookieMatch ? cookieMatch[1] : '';
+            }
+
+            async function wgh_resolveVanitySteamId64(vanity) {
+                try {
+                    const res = await new Promise((resolve, reject) => GM_xmlhttpRequest({
+                        method: 'GET',
+                        url: `https://steamcommunity.com/id/${encodeURIComponent(vanity)}/?xml=1`,
+                        timeout: 10000,
+                        onload: resolve,
+                        onerror: reject,
+                        ontimeout: reject
+                    }));
+                    if (res.status >= 200 && res.status < 400 && res.responseText) {
+                        const m = res.responseText.match(/<steamID64>(7656\d{13})<\/steamID64>/i);
+                        if (m?.[1]) return m[1];
+                    }
+                } catch (e) {}
+                return '';
+            }
+
             async function wgh_extractAppIdsFromPage() {
                 let appIds = [];
-                if (typeof unsafeWindow !== 'undefined' && unsafeWindow.SSR && unsafeWindow.SSR.renderContext && typeof unsafeWindow.SSR.renderContext.queryData === 'string') {
+                let ownerSteamId = '';
+
+                const profileMatch = unsafeWindow.location.pathname.match(/\/wishlist\/profiles\/(7656\d{13})/i);
+                const vanityMatch = unsafeWindow.location.pathname.match(/\/wishlist\/id\/([^/?#]+)/i);
+                if (profileMatch?.[1]) {
+                    ownerSteamId = profileMatch[1];
+                } else if (vanityMatch?.[1]) {
+                    ownerSteamId = await wgh_resolveVanitySteamId64(decodeURIComponent(vanityMatch[1]));
+                }
+
+                if (typeof unsafeWindow?.SSR?.renderContext?.queryData === 'string') {
                     try {
                         const queryData = JSON.parse(unsafeWindow.SSR.renderContext.queryData);
-                        if (queryData && Array.isArray(queryData.queries)) {
-                            const wishlistQuery = queryData.queries.find(q => q && Array.isArray(q.queryKey) && q.queryKey[0] === 'WishlistSortedFiltered');
-                            if (wishlistQuery && wishlistQuery.state && wishlistQuery.state.data && Array.isArray(wishlistQuery.state.data.items)) {
-                                appIds = wishlistQuery.state.data.items.map(item => item.appid);
+                        const queries = Array.isArray(queryData?.queries) ? queryData.queries : [];
+                        for (const q of queries) {
+                            const data = q?.state?.data;
+                            if (!data) continue;
+                            if (!ownerSteamId && Array.isArray(q?.queryKey)) {
+                                const idPart = q.queryKey.find(k => typeof k === 'string' && /^7656\d{13}$/.test(k));
+                                if (idPart) ownerSteamId = idPart;
+                            }
+                            if (Array.isArray(data?.items) && data.items.length > 0 && data.items[0]?.appid) {
+                                const ids = data.items.map(it => Number(it.appid)).filter(n => n > 0);
+                                if (ids.length > appIds.length) appIds = ids;
+                            } else if (Array.isArray(data) && data.length > 0 && data[0]?.appid) {
+                                const ids = data.map(it => Number(it.appid)).filter(n => n > 0);
+                                if (ids.length > appIds.length) appIds = ids;
                             }
                         }
                     } catch (e) {}
                 }
-                if (appIds.length === 0 && typeof unsafeWindow.g_rgWishlistData !== 'undefined' && Array.isArray(unsafeWindow.g_rgWishlistData)) {
-                    appIds = unsafeWindow.g_rgWishlistData.map(item => item.appid).filter(id => id);
+
+                const mySteamId = wgh_resolveMySteamId64();
+                if (!ownerSteamId && !vanityMatch) ownerSteamId = mySteamId;
+                const isOwnWishlist = Boolean((!vanityMatch && !profileMatch) || (ownerSteamId && mySteamId && ownerSteamId === mySteamId));
+
+                if (appIds.length === 0 && isOwnWishlist) {
+                    try {
+                        const res = await fetch(`https://store.steampowered.com/dynamicstore/userdata/?_t=${Date.now()}`, { credentials: 'include' });
+                        if (res.ok) {
+                            const data = await res.json();
+                            if (Array.isArray(data?.rgWishlist) && data.rgWishlist.length > 0) {
+                                appIds = data.rgWishlist.map(Number).filter(n => n > 0);
+                            }
+                        }
+                    } catch (e) {}
                 }
+
+                if (appIds.length === 0 && ownerSteamId) {
+                    try {
+                        const res = await new Promise((resolve, reject) => GM_xmlhttpRequest({
+                            method: 'GET',
+                            url: `https://api.steampowered.com/IWishlistService/GetWishlist/v1?steamid=${ownerSteamId}`,
+                            timeout: 12000,
+                            onload: resolve,
+                            onerror: reject,
+                            ontimeout: reject
+                        }));
+                        if (res.status >= 200 && res.status < 400 && res.responseText) {
+                            const items = JSON.parse(res.responseText)?.response?.items;
+                            if (Array.isArray(items) && items.length > 0) {
+                                appIds = items.map(it => Number(it.appid)).filter(n => n > 0);
+                            }
+                        }
+                    } catch (e) {}
+                }
+
+                if (appIds.length === 0 && Array.isArray(unsafeWindow?.g_rgWishlistData)) {
+                    appIds = unsafeWindow.g_rgWishlistData.map(item => Number(item.appid)).filter(id => id > 0);
+                }
+
+                if (appIds.length === 0) {
+                    appIds = Array.from(document.querySelectorAll('a[href*="/app/"]'))
+                        .map(a => Number((a.getAttribute('href') || a.href || '').match(/\/app\/(\d+)/)?.[1]))
+                        .filter(n => n > 0);
+                }
+
                 if (appIds.length === 0) throw new Error("Не удалось извлечь AppID. Возможно, список желаемого пуст.");
                 return [...new Set(appIds)];
+            }
+
+            function wgh_applyCountryCode(rawCc) {
+                const cc = String(rawCc || '').trim().toUpperCase();
+                const entry = WGH_COUNTRY_CURRENCY_MAP[cc];
+                if (!entry) return false;
+                wgh_currentUserCountryCode = cc;
+                wgh_currentUserCurrencyCode = entry.code;
+                wgh_currentUserISOCurrencyCode = entry.iso.toUpperCase();
+                return true;
             }
 
             function wgh_detectUserRegion() {
@@ -15046,28 +16830,40 @@ if (headerCtn) {
                         const walletInfoQuery = queryData?.queries?.find(q => q?.queryKey?.[0] === 'CurrentUserWalletDetails');
                         const walletInfoInSSR = walletInfoQuery?.state?.data;
                         if (walletInfoInSSR?.has_wallet && walletInfoInSSR?.currency_code && walletInfoInSSR?.wallet_country_code) {
-                            wgh_currentUserCurrencyCode = walletInfoInSSR.currency_code;
-                            wgh_currentUserCountryCode = walletInfoInSSR.wallet_country_code;
-                            wgh_currentUserISOCurrencyCode = WGH_CURRENCY_CODE_TO_ISO[wgh_currentUserCurrencyCode] || null;
-                            if (wgh_currentUserCountryCode && wgh_currentUserISOCurrencyCode) found = true;
+                            wgh_currentUserCurrencyCode = Number(walletInfoInSSR.currency_code);
+                            wgh_currentUserCountryCode = String(walletInfoInSSR.wallet_country_code).toUpperCase();
+                            wgh_currentUserISOCurrencyCode = (WGH_CURRENCY_CODE_TO_ISO[wgh_currentUserCurrencyCode] || 'rub').toUpperCase();
+                            found = true;
                         }
                     } catch (e) {}
                 }
-                if (!found && typeof unsafeWindow?.Config?.COUNTRY === 'string') {
-                    const countryCode = unsafeWindow.Config.COUNTRY;
-                    const currencyInfo = Object.entries(WGH_COUNTRY_CURRENCY_MAP).find(([key]) => key === countryCode);
-                    if (currencyInfo) {
-                        wgh_currentUserCountryCode = currencyInfo[0];
-                        wgh_currentUserCurrencyCode = currencyInfo[1].code;
-                        wgh_currentUserISOCurrencyCode = currencyInfo[1].iso;
-                        found = true;
+                if (!found) {
+                    const appCfgEl = document.getElementById('application_config');
+                    if (appCfgEl) {
+                        try {
+                            const ui = JSON.parse(appCfgEl.getAttribute('data-userinfo') || '{}');
+                            if (ui?.country_code && wgh_applyCountryCode(ui.country_code)) found = true;
+                        } catch (e) {}
+                        if (!found) {
+                            try {
+                                const c = JSON.parse(appCfgEl.getAttribute('data-config') || '{}');
+                                if (c?.COUNTRY && wgh_applyCountryCode(c.COUNTRY)) found = true;
+                            } catch (e) {}
+                        }
                     }
                 }
-                if (!found && typeof unsafeWindow.g_rgWalletInfo !== 'undefined' && unsafeWindow.g_rgWalletInfo.wallet_currency) {
-                    wgh_currentUserCurrencyCode = unsafeWindow.g_rgWalletInfo.wallet_currency;
-                    wgh_currentUserCountryCode = WGH_CURRENCY_CODE_TO_COUNTRY[wgh_currentUserCurrencyCode] || null;
-                    wgh_currentUserISOCurrencyCode = WGH_CURRENCY_CODE_TO_ISO[wgh_currentUserCurrencyCode] || null;
-                    if (wgh_currentUserCountryCode && wgh_currentUserISOCurrencyCode) found = true;
+                if (!found && typeof unsafeWindow?.Config?.COUNTRY === 'string') {
+                    found = wgh_applyCountryCode(unsafeWindow.Config.COUNTRY);
+                }
+                if (!found && unsafeWindow?.g_rgWalletInfo?.wallet_currency) {
+                    wgh_currentUserCurrencyCode = Number(unsafeWindow.g_rgWalletInfo.wallet_currency);
+                    wgh_currentUserCountryCode = WGH_CURRENCY_CODE_TO_COUNTRY[wgh_currentUserCurrencyCode] || 'RU';
+                    wgh_currentUserISOCurrencyCode = (WGH_CURRENCY_CODE_TO_ISO[wgh_currentUserCurrencyCode] || 'rub').toUpperCase();
+                    found = true;
+                }
+                if (!found) {
+                    const ccMatch = document.cookie.match(/(?:^|;\s*)steamCountry=([A-Z]{2})/i);
+                    if (ccMatch?.[1]) found = wgh_applyCountryCode(ccMatch[1]);
                 }
                 if (!found) {
                     wgh_currentUserCountryCode = 'RU';
@@ -15083,18 +16879,11 @@ if (headerCtn) {
                     context: { language: "russian", country_code: countryCode || 'RU', steam_realm: 1 },
                     data_request: {
                         include_assets: true, include_release: true, include_platforms: true,
-                        include_all_purchase_options: true, include_screenshots: true, include_trailers: true,
-                        include_ratings: true, include_tag_count: true, include_reviews: true,
+                        include_all_purchase_options: true, include_screenshots: false, include_trailers: false,
+                        include_ratings: false, include_tag_count: 20, include_reviews: true,
                         include_basic_info: true, include_supported_languages: true, include_full_description: false,
-                        include_included_items: true,
-                        included_item_data_request: {
-                            include_assets: true, include_release: true, include_platforms: true,
-                            include_all_purchase_options: true, include_screenshots: true, include_trailers: true,
-                            include_ratings: true, include_tag_count: true, include_reviews: true,
-                            include_basic_info: true, include_supported_languages: true, include_full_description: false,
-                            include_included_items: true, include_assets_without_overrides: true, apply_user_filters: false, include_links: true
-                        },
-                        include_assets_without_overrides: true, apply_user_filters: false, include_links: true
+                        include_included_items: true, include_assets_without_overrides: true,
+                        apply_user_filters: false, include_links: false
                     }
                 };
                 return new Promise((resolve, reject) => {
@@ -15125,24 +16914,30 @@ if (headerCtn) {
                     if (!wgh_gameDataStore[appid]) {
                         wgh_gameDataStore[appid] = { myData: null, friendData: null, usData: null };
                     }
-                    const headerFileName = item.assets?.header;
-                    const imageUrl = headerFileName ? `${WGH_IMAGE_BASE_URL}${item.id}/${headerFileName}` : `${WGH_IMAGE_BASE_URL}${item.id}/header.jpg`;
+                    const imageUrl = useBuildSteamAssetUrl(item.assets, 'apps', appid, 'header');
                     const extractedData = {
-                        appid: item.appid, name: item.name, type: item.type, imageUrl: imageUrl,
-                        releaseDateTimestamp: item.release?.steam_release_date || null,
-                        reviewScore: item.reviews?.summary_filtered?.review_score || 0,
-                        reviewPercent: item.reviews?.summary_filtered?.percent_positive || 0,
-                        reviewCount: item.reviews?.summary_filtered?.review_count || 0,
-                        reviewDesc: item.reviews?.summary_filtered?.review_score_label || '',
-                        platforms: { windows: item.platforms?.windows || false, mac: item.platforms?.mac || false, linux: item.platforms?.steamos_linux || false },
-                        canGift: item.best_purchase_option?.user_can_purchase_as_gift || false,
-                        priceData: null, publishers: item.basic_info?.publishers?.map(p => p.name).join(", "),
-                        developers: item.basic_info?.developers?.map(d => d.name).join(", "), franchises: item.basic_info?.franchises?.map(f => f.name).join(", "),
-                        is_early_access: item.release?.is_early_access, tagids: item.tagids || [], short_description: item.basic_info?.short_description,
+                        appid: Number(item.appid || appid),
+                        name: useUnescapeHtml(item.name) || `App #${appid}`,
+                        type: item.type,
+                        imageUrl: imageUrl,
+                        releaseDateTimestamp: item.release?.steam_release_date ? Number(item.release.steam_release_date) : null,
+                        reviewScore: Number(item.reviews?.summary_filtered?.review_score || 0),
+                        reviewPercent: Number(item.reviews?.summary_filtered?.percent_positive || 0),
+                        reviewCount: Number(item.reviews?.summary_filtered?.review_count || 0),
+                        reviewDesc: String(item.reviews?.summary_filtered?.review_score_label || ''),
+                        platforms: { windows: Boolean(item.platforms?.windows), mac: Boolean(item.platforms?.mac), linux: Boolean(item.platforms?.steamos_linux) },
+                        canGift: Boolean(item.best_purchase_option?.user_can_purchase_as_gift),
+                        priceData: null,
+                        publishers: (item.basic_info?.publishers || []).map(p => useUnescapeHtml(p.name)).filter(Boolean).join(", "),
+                        developers: (item.basic_info?.developers || []).map(d => useUnescapeHtml(d.name)).filter(Boolean).join(", "),
+                        franchises: (item.basic_info?.franchises || []).map(f => useUnescapeHtml(f.name)).filter(Boolean).join(", "),
+                        is_early_access: Boolean(item.is_early_access ?? item.release?.is_early_access),
+                        tagids: Array.isArray(item.tagids) ? item.tagids : [],
+                        short_description: useUnescapeHtml(item.basic_info?.short_description || '') || undefined,
                         language_support_russian: item.supported_languages?.find(lang => lang.elanguage === 8),
-                        has_demo: !!(item.related_items?.demo_appid || item.related_items?.demos || item.related_items?.standalone_demos || item.related_items?.standalone_demo_appid),
-                        has_playtest: !!(item.related_items?.playtests),
-                        is_coming_soon: !!(item.is_coming_soon || item.release?.is_coming_soon)
+                        has_demo: useHasNonEmpty(item.related_items?.demo_appid) || useHasNonEmpty(item.related_items?.demos) || useHasNonEmpty(item.related_items?.standalone_demos) || useHasNonEmpty(item.related_items?.standalone_demo_appid),
+                        has_playtest: useHasNonEmpty(item.related_items?.playtests),
+                        is_coming_soon: Boolean(item.is_coming_soon || item.release?.is_coming_soon)
                     };
                     const purchaseOption = item.best_purchase_option;
                     if (purchaseOption) {
@@ -15189,7 +16984,7 @@ if (headerCtn) {
                 const titleEl = document.createElement('h3');
                 titleEl.textContent = title; titleEl.style.cssText = `color: #67c1f5; margin-top: 0;`;
                 const descEl = document.createElement('p');
-                descEl.innerHTML = description || 'Описание отсутствует.'; descEl.style.lineHeight = '1.6';
+                descEl.textContent = description || 'Описание отсутствует.'; descEl.style.lineHeight = '1.6';
                 content.appendChild(closeBtn); content.appendChild(titleEl); content.appendChild(descEl);
                 modal.appendChild(content); document.body.appendChild(modal);
                 modal.addEventListener('click', (e) => { if (e.target === modal) modal.remove(); });
@@ -15245,7 +17040,7 @@ if (headerCtn) {
                     friendPriceStr = 'Цена друга: ...'; card.dataset.giftablePrice = 'false';
                 }
 
-                const tagsHtml = myData.tagids.slice(0, 5).map(tagId => `<div class="wghTag">${tagsData[tagId] || `Тег #${tagId}`}</div>`).join('');
+                const tagsHtml = myData.tagids.slice(0, 5).map(tagId => `<div class="wghTag">${wgh_escapeHtml(tagsData[tagId] || `Тег #${tagId}`)}</div>`).join('');
 
                 let languageSupportRussianText = "Отсутствует";
                 if (myData.language_support_russian) {
@@ -15278,24 +17073,24 @@ if (headerCtn) {
                 descButton.onclick = (e) => { e.preventDefault(); e.stopPropagation(); wgh_showDescriptionModal(myData.name, myData.short_description); };
 
                 card.innerHTML = `
-                    <a href="https://store.steampowered.com/app/${appid}" target="_blank" class="wghCardLink">
+                    <a href="https://store.steampowered.com/app/${appid}" target="_blank" rel="noopener noreferrer" class="wghCardLink">
                         <div class="wghCardImageWrapper">
-                            <img src="${myData.imageUrl}" alt="${myData.name}" loading="lazy" onerror="this.onerror=null;this.src='https://i.imgur.com/yF0hawg.jpeg';">
+                            <img src="${wgh_escapeHtml(myData.imageUrl)}" alt="${wgh_escapeHtml(myData.name)}" loading="lazy" onerror="this.onerror=null;this.src='${WGH_IMAGE_BASE_URL}${appid}/header.jpg';">
                             ${myData.priceData?.discountPercent > 0 ? `<div class="wghCardDiscountBadge">-${myData.priceData.discountPercent}%</div>` : ''}
                         </div>
                     </a>
                     <div class="wghCardContent">
-                        <a href="https://store.steampowered.com/app/${appid}" target="_blank" class="wghCardTitle" title="${myData.name}">${myData.name}</a>
+                        <a href="https://store.steampowered.com/app/${appid}" target="_blank" rel="noopener noreferrer" class="wghCardTitle" title="${wgh_escapeHtml(myData.name)}">${wgh_escapeHtml(myData.name)}</a>
                         <div class="wghCardPrice">
-                            ${myData.priceData?.formattedOriginal ? `<span class="wghOriginalPrice">${myData.priceData.formattedOriginal}</span>` : ''}
-                            <span class="wghCurrentPrice">${myData.priceData?.formattedFinal || 'N/A'}</span>
+                            ${myData.priceData?.formattedOriginal ? `<span class="wghOriginalPrice">${wgh_escapeHtml(myData.priceData.formattedOriginal)}</span>` : ''}
+                            <span class="wghCurrentPrice">${wgh_escapeHtml(myData.priceData?.formattedFinal || 'N/A')}</span>
                         </div>
                         ${rrcInfoHtml}
                         <div class="wghCardReviews ${reviewClass}" title="${myData.reviewCount.toLocaleString('ru-RU')} отзывов">${wgh_getCustomReviewDescription(myData.reviewPercent, myData.reviewCount)} (${myData.reviewPercent}%) | ${myData.reviewCount.toLocaleString('ru-RU')}</div>
                         <div class="wghCardInfoGrid">
-                            <div class="wghCardInfoItem"><strong>Издатель:</strong> <span>${myData.publishers || 'N/A'}</span></div>
-                            <div class="wghCardInfoItem"><strong>Разработчик:</strong> <span>${myData.developers || 'N/A'}</span></div>
-                            <div class="wghCardInfoItem"><strong>Серия:</strong> <span>${myData.franchises || 'N/A'}</span></div>
+                            <div class="wghCardInfoItem"><strong>Издатель:</strong> <span>${wgh_escapeHtml(myData.publishers || 'N/A')}</span></div>
+                            <div class="wghCardInfoItem"><strong>Разработчик:</strong> <span>${wgh_escapeHtml(myData.developers || 'N/A')}</span></div>
+                            <div class="wghCardInfoItem"><strong>Серия:</strong> <span>${wgh_escapeHtml(myData.franchises || 'N/A')}</span></div>
                             <div class="wghCardInfoItem"><strong>Ранний доступ:</strong> <span>${myData.is_early_access ? 'Да' : 'Нет'}</span></div>
                             <div class="wghCardInfoItem"><strong>Дата выхода:</strong> <span>${releaseDateStr}</span></div>
                             <div class="wghCardInfoItem"><strong>Русский язык:</strong> <span>${languageSupportRussianText}</span></div>
@@ -15480,16 +17275,29 @@ if (headerCtn) {
 
             async function wgh_fetchExchangeRates(baseCurrencyIso) {
                 if (!baseCurrencyIso) throw new Error("Base currency ISO code not provided");
+                const isoLower = baseCurrencyIso.toLowerCase();
+                const cacheKey = `use_wgh_rates_${isoLower}`;
+                const cached = GM_getValue(cacheKey, null);
+                if (cached?.rates && Date.now() - cached.timestamp < 6 * 60 * 60 * 1000) {
+                    return cached.rates;
+                }
                 return new Promise((resolve, reject) => {
                     GM_xmlhttpRequest({
-                        method: "GET", url: `${WGH_CURRENCY_API_URL}${baseCurrencyIso.toLowerCase()}.json`, responseType: 'json', timeout: WGH_REQUEST_TIMEOUT_MS / 2,
+                        method: "GET", url: `${WGH_CURRENCY_API_URL}${isoLower}.json`, responseType: 'json', timeout: WGH_REQUEST_TIMEOUT_MS / 2,
                         onload: (response) => {
                             if (response.status >= 200 && response.status < 400 && response.response) {
-                                const rates = response.response[baseCurrencyIso.toLowerCase()];
-                                if (rates && typeof rates === 'object') resolve(rates); else reject(new Error(`Курсы не найдены`));
-                            } else reject(new Error(`Ошибка API: статус ${response.status}`));
+                                const rates = response.response[isoLower];
+                                if (rates && typeof rates === 'object') {
+                                    GM_setValue(cacheKey, { timestamp: Date.now(), rates });
+                                    resolve(rates);
+                                    return;
+                                }
+                            }
+                            if (cached?.rates) resolve(cached.rates);
+                            else reject(new Error(`Ошибка API: статус ${response.status}`));
                         },
-                        onerror: () => reject(new Error('Сетевая ошибка API')), ontimeout: () => reject(new Error('Таймаут запроса API'))
+                        onerror: () => cached?.rates ? resolve(cached.rates) : reject(new Error('Сетевая ошибка API')),
+                        ontimeout: () => cached?.rates ? resolve(cached.rates) : reject(new Error('Таймаут запроса API'))
                     });
                 });
             }
@@ -15625,7 +17433,13 @@ if (headerCtn) {
                 await wgh_loadSteamTags().then(data => { wgh_allTags = data; });
                 wgh_detectUserRegion();
                 wgh_addStyles();
-                wgh_addAnalyzeButton();
+                if (!wgh_addAnalyzeButton() && document.body) {
+                    const obs = new MutationObserver((_m, o) => {
+                        if (wgh_addAnalyzeButton()) o.disconnect();
+                    });
+                    obs.observe(document.body, { childList: true, subtree: true });
+                    setTimeout(() => obs.disconnect(), 10000);
+                }
             }
 
             setTimeout(wgh_initialize, WGH_INITIAL_DELAY_MS);
@@ -15862,9 +17676,46 @@ if (headerCtn) {
 
             function pgh_parsePrice(priceStr) {
                 if (typeof priceStr !== 'string' && typeof priceStr !== 'number') return null;
-                const cleaned = String(priceStr).replace(/[^0-9.,]/g, '').replace(',', '.');
-                const price = parseFloat(cleaned);
+                const match = String(priceStr).match(/\d[\d\s.,]*\d|\d/);
+                if (!match) return null;
+                const raw = match[0].replace(/\s+/g, '');
+                let normalized = raw;
+                const hasDot = raw.includes('.');
+                const hasComma = raw.includes(',');
+                if (hasDot && hasComma) {
+                    if (raw.lastIndexOf(',') > raw.lastIndexOf('.')) {
+                        normalized = raw.replace(/\./g, '').replace(',', '.');
+                    } else {
+                        normalized = raw.replace(/,/g, '');
+                    }
+                } else if (hasComma) {
+                    const parts = raw.split(',');
+                    if (parts.length > 2 || (parts.length === 2 && parts[1].length === 3)) {
+                        normalized = raw.replace(/,/g, '');
+                    } else {
+                        normalized = raw.replace(',', '.');
+                    }
+                } else if (hasDot) {
+                    const parts = raw.split('.');
+                    if (parts.length > 2 || (parts.length === 2 && parts[1].length === 3 && parts[0] !== '0')) {
+                        normalized = raw.replace(/\./g, '');
+                    }
+                }
+                const price = parseFloat(normalized);
                 return isNaN(price) ? null : price;
+            }
+
+            function pgh_formatCurrencySafe(val, iso) {
+                try {
+                    return val.toLocaleString('ru-RU', {
+                        style: 'currency',
+                        currency: String(iso || 'rub').toUpperCase(),
+                        minimumFractionDigits: 0,
+                        maximumFractionDigits: 2
+                    });
+                } catch (e) {
+                    return `${val.toFixed(2)} ${String(iso || '').toUpperCase()}`;
+                }
             }
 
             function pgh_getCurrentGameInfo() {
@@ -15879,8 +17730,9 @@ if (headerCtn) {
 
                 if (pgh_currentUserPrice === null || pgh_currentUserPrice === 0) {
                     const purchaseBlock = document.querySelector('.game_purchase_action .price[data-price-final], .discount_block .discount_final_price[data-price-final]');
-                    if (purchaseBlock) {
-                        pgh_currentUserPrice = pgh_parsePrice(purchaseBlock.dataset.priceFinal) / 100;
+                    if (purchaseBlock?.dataset?.priceFinal) {
+                        const cents = pgh_parsePrice(purchaseBlock.dataset.priceFinal);
+                        pgh_currentUserPrice = cents !== null ? cents / 100 : null;
                     } else {
                          const simplePrice = document.querySelector('.game_purchase_action .price:not([data-price-final])');
                          if(simplePrice) {
@@ -16069,17 +17921,18 @@ if (headerCtn) {
                     if (res.status === 200) {
                         const data = JSON.parse(res.responseText);
                         const picsData = data[packageId];
-                        if (picsData && picsData.extended) {
-                            const restrictedKey = Object.keys(picsData.extended).find(k => k.toLowerCase() === 'purchaserestrictedcountries');
+                        const extKey = picsData && typeof picsData === 'object' ? Object.keys(picsData).find(k => k.toLowerCase() === 'extended') : null;
+                        const extended = extKey ? picsData[extKey] : null;
+                        if (extended && typeof extended === 'object') {
+                            const restrictedKey = Object.keys(extended).find(k => k.toLowerCase() === 'purchaserestrictedcountries');
                             if (restrictedKey) {
-                                const restrictedList = picsData.extended[restrictedKey].split(' ').map(c => c.trim().toUpperCase());
+                                const restrictedList = String(extended[restrictedKey] || '').split(/\s+/).map(c => c.trim().toUpperCase()).filter(Boolean);
                                 if (restrictedList.includes(friendCountryCode.toUpperCase())) {
-                                    return { status: 'blocked', message: '🚫 ПОДАРОК НЕВОЗМОЖЕН: Жесткая блокировка пакета издателем (PICS) для этого региона.' };
+                                    return { status: 'blocked', message: '🚫 ПОДАРОК НЕВОЗМОЖЕН: Жёсткая блокировка пакета издателем (PICS) для этого региона.' };
                                 }
                             }
-                            return { status: 'ok', message: '✅ PICS: Жестких ограничений нет.' };
                         }
-                        return { status: 'ok', message: '✅ PICS: Жестких ограничений нет.' };
+                        return { status: 'ok', message: '✅ PICS: Жёстких ограничений нет.' };
                     }
                     return { status: 'unknown', message: 'Проверка PICS: Локальный сервер вернул ошибку.' };
                 } catch (e) {
@@ -16120,19 +17973,24 @@ if (headerCtn) {
                     let localPackageId = friendPriceData.packageId;
                     if (!localPackageId) {
                         const subInput = document.querySelector('input[name="subid"]');
-                        if (subInput) localPackageId = parseInt(subInput.value, 10);
+                        if (subInput?.value) localPackageId = parseInt(subInput.value, 10);
+                    }
+                    if (!localPackageId) {
+                        const cartLink = document.querySelector('a[href*="addToCart("]');
+                        const m = cartLink?.getAttribute('href')?.match(/addToCart\(\s*(\d+)\s*\)/);
+                        if (m) localPackageId = parseInt(m[1], 10);
                     }
 
                     const picsResult = await pgh_checkPics(localPackageId, selectedRegion);
 
                     let resultHTML = `
-                        Ваша цена: <b>${userPrice.toLocaleString('ru-RU', { style: 'currency', currency: pgh_currentUserCurrencyISO.toUpperCase(), minimumFractionDigits: 0, maximumFractionDigits: 2 })}</b><br>
+                        Ваша цена: <b>${pgh_formatCurrencySafe(userPrice, pgh_currentUserCurrencyISO)}</b><br>
                     `;
 
                     if (friendPrice !== null) {
-                        resultHTML += `Цена друга: <b>${friendPrice.toLocaleString('ru-RU', { style: 'currency', currency: friendCurrencyISO.toUpperCase(), minimumFractionDigits: 0, maximumFractionDigits: 2 })}</b>`;
-                        if (pgh_currentUserCurrencyISO !== friendCurrencyISO && exchangeRateUsed !== null) {
-                             resultHTML += ` ≈ ${friendPriceInUserCurrency.toLocaleString('ru-RU', { style: 'currency', currency: pgh_currentUserCurrencyISO.toUpperCase(), minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+                        resultHTML += `Цена друга: <b>${pgh_formatCurrencySafe(friendPrice, friendCurrencyISO)}</b>`;
+                        if (pgh_currentUserCurrencyISO !== friendCurrencyISO && exchangeRateUsed !== null && friendPriceInUserCurrency !== null) {
+                             resultHTML += ` ≈ ${pgh_formatCurrencySafe(friendPriceInUserCurrency, pgh_currentUserCurrencyISO)}`;
                         }
                     } else {
                         resultHTML += `Цена друга: <b>Скрыта/Недоступна</b>`;
@@ -16146,7 +18004,7 @@ if (headerCtn) {
                             resultHTML += `<div class="pgh_result_block pgh_result_warn">Цена друга неизвестна.<br><small style="font-weight:normal;">Steam рассчитает итоговую стоимость прямо на странице оформления покупки.</small></div>`;
                         } else {
                             if (friendPriceInUserCurrency > userPrice) {
-                                resultHTML += `<div class="pgh_result_block pgh_result_bad">У друга дороже!<br><small style="font-weight:normal;">Вы заплатите цену региона друга: ${friendPriceInUserCurrency.toLocaleString('ru-RU', { style: 'currency', currency: pgh_currentUserCurrencyISO.toUpperCase(), minimumFractionDigits: 0, maximumFractionDigits: 2 })}.</small></div>`;
+                                resultHTML += `<div class="pgh_result_block pgh_result_bad">У друга дороже!<br><small style="font-weight:normal;">Вы заплатите цену региона друга: ${pgh_formatCurrencySafe(friendPriceInUserCurrency, pgh_currentUserCurrencyISO)}.</small></div>`;
                             } else if (friendPriceInUserCurrency < userPrice) {
                                 resultHTML += `<div class="pgh_result_block pgh_result_warn">У друга дешевле.<br><small style="font-weight:normal;">Вы заплатите свою обычную цену. Другу выгоднее купить игру самому.</small></div>`;
                             } else {
@@ -16253,6 +18111,8 @@ if (headerCtn) {
 
             // --- Глобальные переменные SM ---
             let sm_currentSearchQuery = '';
+            let sm_openSeq = 0;
+            let sm_queryEditedManually = false;
             let sm_steamPageOffersCache = [];
             let sm_selectedSteamItem = null;
             let sm_currentResults = [];
@@ -16290,9 +18150,33 @@ if (headerCtn) {
 
             // --- Вспомогательные функции SM ---
             function sm_parsePrice(priceStr) {
-                if (!priceStr) return null;
-                const cleaned = String(priceStr).replace(/[^0-9.,]/g, '').replace(',', '.');
-                const price = parseFloat(cleaned);
+                if (priceStr === null || priceStr === undefined || priceStr === '') return null;
+                const match = String(priceStr).match(/\d[\d\s.,]*\d|\d/);
+                if (!match) return null;
+                const raw = match[0].replace(/\s+/g, '');
+                let normalized = raw;
+                const hasDot = raw.includes('.');
+                const hasComma = raw.includes(',');
+                if (hasDot && hasComma) {
+                    if (raw.lastIndexOf(',') > raw.lastIndexOf('.')) {
+                        normalized = raw.replace(/\./g, '').replace(',', '.');
+                    } else {
+                        normalized = raw.replace(/,/g, '');
+                    }
+                } else if (hasComma) {
+                    const parts = raw.split(',');
+                    if (parts.length > 2 || (parts.length === 2 && parts[1].length === 3)) {
+                        normalized = raw.replace(/,/g, '');
+                    } else {
+                        normalized = raw.replace(',', '.');
+                    }
+                } else if (hasDot) {
+                    const parts = raw.split('.');
+                    if (parts.length > 2 || (parts.length === 2 && parts[1].length === 3 && parts[0] !== '0')) {
+                        normalized = raw.replace(/\./g, '');
+                    }
+                }
+                const price = parseFloat(normalized);
                 return isNaN(price) ? null : price;
             }
 
@@ -16344,39 +18228,49 @@ if (headerCtn) {
                 return price * rate;
             }
 
+            async function sm_resolveRateToRub(currencyCode) {
+                const lower = String(currencyCode || 'rub').toLowerCase();
+                if (lower === 'rub') return 1;
+                if (sm_exchangeRates[lower]?.rub) return sm_exchangeRates[lower].rub;
+                if (sm_exchangeRates.rub?.[lower]) return 1 / sm_exchangeRates.rub[lower];
+                try {
+                    const rates = await sm_fetchExchangeRates(lower);
+                    if (rates?.rub) return rates.rub;
+                } catch (e) {}
+                return sm_exchangeRates.rub?.[lower] ? 1 / sm_exchangeRates.rub[lower] : null;
+            }
+
             async function sm_processItemCurrency(itemData, priceString) {
-                if (!priceString || typeof priceString !== 'string') {
+                if (itemData.currentPrice === null) {
                     itemData.currency = 'RUB';
                     return itemData;
                 }
 
-                if (priceString.includes('$') || itemData.currency?.toUpperCase() === 'USD' || itemData.currency?.toUpperCase() === 'CIS') {
-                    itemData.currency = 'USD';
-                    const usdToRubRate = sm_exchangeRates?.usd?.rub;
-                    if (usdToRubRate) {
-                        itemData.currentPrice = itemData.currentPrice * usdToRubRate;
-                    } else {
-                        const rubToUsdRate = sm_exchangeRates?.rub?.usd;
-                        if(rubToUsdRate) {
-                             itemData.currentPrice = itemData.currentPrice / rubToUsdRate;
-                        } else {
-                            sm_logError(itemData.storeName, 'Нет курсов для конвертации USD в RUB');
-                            return null;
-                        }
+                let code = 'RUB';
+                const pStr = typeof priceString === 'string' ? priceString : '';
+                const hint = String(itemData.currency || '').trim().toUpperCase();
+
+                if (pStr.includes('$') || hint === 'USD' || hint === 'CIS') code = 'USD';
+                else if (pStr.includes('€') || hint === 'EUR') code = 'EUR';
+                else if (pStr.includes('£') || hint === 'GBP') code = 'GBP';
+                else if (pStr.includes('₸') || hint === 'KZT') code = 'KZT';
+                else if (pStr.includes('₴') || hint === 'UAH') code = 'UAH';
+
+                if (code !== 'RUB') {
+                    const rate = await sm_resolveRateToRub(code);
+                    if (!rate) {
+                        sm_logError(itemData.storeName, `Нет курсов для конвертации ${code} в RUB`);
+                        return null;
                     }
-                } else if (priceString.includes('₸') || itemData.currency?.toUpperCase() === 'KZT') {
-                    itemData.currency = 'KZT';
-                    const kztToRubRate = sm_exchangeRates?.kzt?.rub;
-                     if (kztToRubRate) {
-                        itemData.currentPrice = itemData.currentPrice * kztToRubRate;
-                    } else {
-                         sm_logError(itemData.storeName, 'Нет курсов для конвертации KZT в RUB');
-                         return null;
+                    itemData.currentPrice = itemData.currentPrice * rate;
+                    if (itemData.originalPrice !== null && itemData.originalPrice !== undefined) {
+                        itemData.originalPrice = itemData.originalPrice * rate;
+                    }
+                    if (itemData.discountAmount !== null && itemData.discountAmount !== undefined) {
+                        itemData.discountAmount = itemData.discountAmount * rate;
                     }
                 }
-                else {
-                    itemData.currency = 'RUB';
-                }
+
                 itemData.currency = 'RUB';
                 return itemData;
             }
@@ -16438,8 +18332,50 @@ if (headerCtn) {
             }
 
             function sm_getSteamGameName() {
-                const appNameElement = document.querySelector('#appHubAppName');
+                const appNameElement = document.querySelector('#appHubAppName, .apphub_AppName');
                 return appNameElement ? appNameElement.textContent.trim() : '';
+            }
+
+            const sm_englishNameCache = new Map();
+            async function sm_getEnglishSteamGameName() {
+                const fallback = sm_getSteamGameName();
+                const match = unsafeWindow.location.pathname.match(/\/app\/(\d+)/);
+                if (!match) return fallback;
+                const appId = match[1];
+                if (sm_englishNameCache.has(appId)) return sm_englishNameCache.get(appId) || fallback;
+
+                const queryApi = (cc) => new Promise((resolve) => {
+                    const req = {
+                        ids: [{ appid: parseInt(appId, 10) }],
+                        context: { language: 'english', country_code: cc, steam_realm: 1 },
+                        data_request: { include_basic_info: true }
+                    };
+                    GM_xmlhttpRequest({
+                        method: 'GET',
+                        url: `https://api.steampowered.com/IStoreBrowseService/GetItems/v1?input_json=${encodeURIComponent(JSON.stringify(req))}`,
+                        timeout: 8000,
+                        onload: (res) => {
+                            try {
+                                if (res.status >= 200 && res.status < 400 && res.responseText) {
+                                    const nm = JSON.parse(res.responseText)?.response?.store_items?.[0]?.name;
+                                    resolve(typeof nm === 'string' ? useUnescapeHtml(nm).trim() : '');
+                                    return;
+                                }
+                            } catch (e) {}
+                            resolve('');
+                        },
+                        onerror: () => resolve(''),
+                        ontimeout: () => resolve('')
+                    });
+                });
+
+                let eng = await queryApi('US');
+                if (!eng) eng = await queryApi('RU');
+                if (eng) {
+                    sm_englishNameCache.set(appId, eng);
+                    return eng;
+                }
+                return fallback;
             }
 
             function sm_logError(storeName, message, error = null) {
@@ -16471,6 +18407,13 @@ if (headerCtn) {
                     return sm_fetchExchangeRates.promises[lowerBase];
                 }
 
+                const cacheKey = `use_sm_rates_${lowerBase}`;
+                const cached = GM_getValue(cacheKey, null);
+                if (cached?.rates && Date.now() - cached.ts < 6 * 60 * 60 * 1000) {
+                    sm_exchangeRates[lowerBase] = cached.rates;
+                    return cached.rates;
+                }
+
                 const apiUrl = `https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/${lowerBase}.json`;
                 sm_fetchExchangeRates.promises[lowerBase] = new Promise((resolve, reject) => {
                     GM_xmlhttpRequest({
@@ -16483,6 +18426,7 @@ if (headerCtn) {
                                 const rates = response.response[lowerBase];
                                 if (rates && typeof rates === 'object') {
                                     sm_exchangeRates[lowerBase] = rates;
+                                    GM_setValue(cacheKey, { ts: Date.now(), rates });
                                     resolve(rates);
                                 } else {
                                     delete sm_fetchExchangeRates.promises[lowerBase];
@@ -16558,6 +18502,25 @@ if (headerCtn) {
             }
 
             function sm_switchToUsdMode() {
+                if (sm_currentCurrencyMode !== 'USD') {
+                    const rubToUsdRate = sm_exchangeRates?.rub?.usd;
+                    if (rubToUsdRate) {
+                        [
+                            { id: 'smFilterPriceMin', key: 'priceMin' },
+                            { id: 'smFilterPriceMax', key: 'priceMax' },
+                            { id: 'smFilterDiscountAmountMin', key: 'discountAmountMin' },
+                            { id: 'smFilterDiscountAmountMax', key: 'discountAmountMax' }
+                        ].forEach(({ id, key }) => {
+                            const val = parseFloat(sm_currentFilters[key]);
+                            if (!isNaN(val) && val > 0) {
+                                const converted = (val * rubToUsdRate).toFixed(2);
+                                sm_saveFilter(key, converted);
+                                const el = document.getElementById(id);
+                                if (el) el.value = converted;
+                            }
+                        });
+                    }
+                }
                 sm_currentCurrencyMode = 'USD';
                 GM_setValue(SM_CURRENCY_MODE_STORAGE_KEY, 'USD');
                 sm_updateCurrencyToggleButton();
@@ -16569,6 +18532,25 @@ if (headerCtn) {
             }
 
             function sm_switchToRubMode() {
+                if (sm_currentCurrencyMode !== 'RUB') {
+                    const rubToUsdRate = sm_exchangeRates?.rub?.usd;
+                    if (rubToUsdRate) {
+                        [
+                            { id: 'smFilterPriceMin', key: 'priceMin' },
+                            { id: 'smFilterPriceMax', key: 'priceMax' },
+                            { id: 'smFilterDiscountAmountMin', key: 'discountAmountMin' },
+                            { id: 'smFilterDiscountAmountMax', key: 'discountAmountMax' }
+                        ].forEach(({ id, key }) => {
+                            const val = parseFloat(sm_currentFilters[key]);
+                            if (!isNaN(val) && val > 0) {
+                                const converted = String(Math.round(val / rubToUsdRate));
+                                sm_saveFilter(key, converted);
+                                const el = document.getElementById(id);
+                                if (el) el.value = converted;
+                            }
+                        });
+                    }
+                }
                 sm_currentCurrencyMode = 'RUB';
                 GM_setValue(SM_CURRENCY_MODE_STORAGE_KEY, 'RUB');
                 sm_updateCurrencyToggleButton();
@@ -17165,10 +19147,12 @@ if (headerCtn) {
                 });
             }
 
-            function sm_showIgmAuthModal() {
-                const modalId = 'smIgmAuthModal';
+            function sm_showIgmSubscriptionModal() {
+                const modalId = 'smIgmSubscriptionModal';
                 const existing = document.getElementById(modalId);
                 if (existing) existing.remove();
+
+                const isEnabled = GM_getValue('sm_igmgg_use_subscription_price', false);
 
                 const modal = document.createElement('div');
                 modal.id = modalId;
@@ -17181,43 +19165,38 @@ if (headerCtn) {
                 const content = document.createElement('div');
                 content.style.cssText = `
                     background-color: #1f2c3a; color: #c6d4df; padding: 25px;
-                    border-radius: 5px; border: 1px solid #FFB300;
-                    width: 90%; max-width: 470px; text-align: left;
+                    border-radius: 5px; border: 1px solid #67c1f5;
+                    width: 90%; max-width: 440px; text-align: left;
                     box-shadow: 0 5px 25px rgba(0,0,0,0.6);
                 `;
 
                 content.innerHTML = `
-                    <h4 style="margin-top:0; color:#FFB300; text-align:center;">IGM.gg заблокировал запрос (403)</h4>
-                    <p style="margin-bottom:12px; line-height:1.5;">
-                        Магазин <b>IGM.gg</b> использует защиту <b>Qrator</b> с JS-проверкой браузера. Без активной сессионной cookie запросы к его API отклоняются.
+                    <h4 style="margin-top:0; color:#67c1f5; text-align:center;">Настройки IGM.gg</h4>
+                    <p style="margin-bottom:15px; line-height:1.5; font-size:13px; color:#9bb4c8;">
+                        Если у вас есть активная подписка на IGM.gg, включите эту опцию, чтобы отображать сниженные цены по подписке (при их наличии в API).
                     </p>
-                    <p style="margin-bottom:20px; line-height:1.5; color:#9bb4c8;">
-                        <b>Как исправить:</b><br>
-                        1. Нажмите кнопку <b>«Открыть IGM.gg»</b>.<br>
-                        2. Подождите 2–3 секунды на открывшейся вкладке, пока сайт загрузится.<br>
-                        3. Вернитесь сюда и нажмите <b>«Повторить поиск»</b> (или «Обновить %»).
-                    </p>
-                    <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
-                        <button id="smIgmOpenSiteBtn" class="salesMasterBtn" style="background-color:#FFB300; color:#1b2838; border-color:#FFB300; font-weight:bold;">Открыть IGM.gg</button>
-                        <button id="smIgmRetrySearchBtn" class="salesMasterBtn" style="background-color:rgba(77, 136, 255, 0.8); border-color:#4D88FF;">Повторить поиск</button>
-                        <button id="smIgmAuthCloseBtn" class="salesMasterBtn">Закрыть</button>
+                    <label style="display:flex; align-items:center; gap:10px; cursor:pointer; margin-bottom:20px; font-size:14px;">
+                        <input type="checkbox" id="smIgmSubCheckbox" ${isEnabled ? 'checked' : ''} style="width:18px; height:18px; accent-color:#67c1f5; cursor:pointer;">
+                        <span>Учитывать цену по подписке IGM.gg</span>
+                    </label>
+                    <div style="display:flex; justify-content:flex-end; gap:10px;">
+                        <button id="smIgmSubCancelBtn" class="salesMasterBtn">Отмена</button>
+                        <button id="smIgmSubSaveBtn" class="salesMasterBtn" style="background-color:rgba(77, 136, 255, 0.8); border-color:#4D88FF;">Сохранить</button>
                     </div>
                 `;
 
                 modal.appendChild(content);
                 document.body.appendChild(modal);
 
-                document.getElementById('smIgmOpenSiteBtn').onclick = () => {
-                    window.open('https://igm.gg/', '_blank', 'noopener,noreferrer');
-                };
-
-                document.getElementById('smIgmRetrySearchBtn').onclick = () => {
+                document.getElementById('smIgmSubCancelBtn').onclick = () => modal.remove();
+                document.getElementById('smIgmSubSaveBtn').onclick = () => {
+                    const checked = document.getElementById('smIgmSubCheckbox').checked;
+                    GM_setValue('sm_igmgg_use_subscription_price', checked);
                     modal.remove();
-                    if (sm_searchBtn) sm_searchBtn.click();
+                    if (checked !== isEnabled && sm_currentResults.length > 0) {
+                        sm_triggerSearch(true, false);
+                    }
                 };
-
-                document.getElementById('smIgmAuthCloseBtn').onclick = () => modal.remove();
-
                 modal.addEventListener('click', (e) => {
                     if (e.target === modal) modal.remove();
                 });
@@ -17265,7 +19244,7 @@ if (headerCtn) {
                 modal.appendChild(content);
                 document.body.appendChild(modal);
 
-                document.getElementById('smIgmOpenSiteBtn').onclick = (e) => {
+                document.getElementById('smIgmOpenSiteBtn').onclick = () => {
                     const link = document.createElement('a');
                     link.href = 'https://igm.gg/';
                     link.target = '_blank';
@@ -17313,6 +19292,7 @@ if (headerCtn) {
                             const importModal = document.getElementById('smImportModal');
                             const editQueryModal = document.getElementById('smEditQueryModal');
                             const igmModal = document.getElementById('smIgmSubscriptionModal');
+                            const igmAuthModal = document.getElementById('smIgmAuthModal');
                             const usdConfirmModal = document.getElementById('smUsdConfirmDialog');
                             const overwriteModal = document.getElementById('smOverwriteConfirmModal');
 
@@ -17321,6 +19301,7 @@ if (headerCtn) {
                             else if (importModal) { importModal.remove(); }
                             else if (editQueryModal) { editQueryModal.remove(); }
                             else if (igmModal) { igmModal.remove(); }
+                            else if (igmAuthModal) { igmAuthModal.remove(); }
                             else if (usdConfirmModal) { usdConfirmModal.remove(); }
                             else if (overwriteModal) { overwriteModal.remove(); }
                             else { sm_hideModal(); }
@@ -17330,22 +19311,11 @@ if (headerCtn) {
                     sm_modal._escHandler = handleEsc;
                 }
 
+                const seq = ++sm_openSeq;
+                sm_queryEditedManually = false;
                 sm_currentSearchQuery = sm_getSteamGameName();
                 sm_steamPageOffersCache = [];
                 sm_selectedSteamItem = null;
-
-                try {
-                    sm_updateStatus('Загрузка курсов валют...', true);
-                    await Promise.allSettled([
-                        sm_fetchExchangeRates('rub'), sm_fetchExchangeRates('usd'),
-                        sm_fetchExchangeRates('eur'), sm_fetchExchangeRates('gbp'),
-                        sm_fetchExchangeRates('kzt'), sm_fetchExchangeRates('uah')
-                    ]);
-                    sm_updateStatus('Нажмите "Обновить %" для поиска цен...');
-                } catch (e) {
-                    sm_updateStatus('Ошибка загрузки курсов валют!', false);
-                    console.error("[SalesMaster] Не удалось загрузить курсы валют:", e);
-                }
 
                 if (sm_currentResults.length > 0 || sm_resultsDiv.innerHTML !== '') {
                     sm_resultsDiv.innerHTML = '';
@@ -17362,6 +19332,20 @@ if (headerCtn) {
                 sm_renderStoreCheckboxes();
                 sm_positionSidePanels();
                 sm_updateCurrencyToggleButton();
+
+                sm_updateStatus('Определение названия и курсов валют...', true);
+                const [engName] = await Promise.all([
+                    sm_getEnglishSteamGameName(),
+                    Promise.allSettled([
+                        sm_fetchExchangeRates('rub'), sm_fetchExchangeRates('usd'),
+                        sm_fetchExchangeRates('eur'), sm_fetchExchangeRates('gbp'),
+                        sm_fetchExchangeRates('kzt'), sm_fetchExchangeRates('uah')
+                    ])
+                ]);
+                if (seq !== sm_openSeq || !sm_modal || sm_modal.style.display === 'none') return;
+                if (!sm_queryEditedManually && engName) {
+                    sm_currentSearchQuery = engName;
+                }
 
                 if (scriptsConfig.salesMasterAutoSearch) {
                     sm_triggerSearch(false, true);
@@ -17692,6 +19676,7 @@ if (headerCtn) {
                 input.focus();
 
                 const saveAndClose = () => {
+                    sm_queryEditedManually = true;
                     const prevQuery = sm_currentSearchQuery;
                     sm_currentSearchQuery = input.value.trim();
                     const filterInput = document.getElementById('smTitleFilterInput');
@@ -18265,15 +20250,28 @@ if (headerCtn) {
                 const titleFilterInput = document.getElementById('smTitleFilterInput');
                 const rawTitleFilterText = titleFilterInput ? titleFilterInput.value.trim() : '';
 
+                const parseMin = (v, fallback) => {
+                    const n = parseFloat(v);
+                    return !isNaN(n) ? n : fallback;
+                };
+                const parseMax = (v, fallback) => {
+                    const n = parseFloat(v);
+                    return !isNaN(n) ? n : fallback;
+                };
+
                 const keywords = sm_exclusionKeywords.map(k => k.toLowerCase());
-                const pMin = parseFloat(sm_currentFilters.priceMin) || 0;
-                const pMax = parseFloat(sm_currentFilters.priceMax) || Infinity;
-                const dpMin = parseFloat(sm_currentFilters.discountPercentMin) || 0;
-                const dpMax = parseFloat(sm_currentFilters.discountPercentMax) || 100;
-                const daMin = parseFloat(sm_currentFilters.discountAmountMin) || 0;
-                const daMax = parseFloat(sm_currentFilters.discountAmountMax) || Infinity;
+                const pMin = parseMin(sm_currentFilters.priceMin, 0);
+                const pMax = parseMax(sm_currentFilters.priceMax, Infinity);
+                const dpMin = parseMin(sm_currentFilters.discountPercentMin, 0);
+                const dpMax = parseMax(sm_currentFilters.discountPercentMax, 100);
+                const daMin = parseMin(sm_currentFilters.discountAmountMin, 0);
+                const daMax = parseMax(sm_currentFilters.discountAmountMax, Infinity);
                 const hasDiscountFilter = sm_currentFilters.hasDiscount || false;
                 const activeStoreFilters = sm_currentFilters.stores;
+
+                const currencyRate = (sm_currentCurrencyMode === 'USD' && sm_exchangeRates?.rub?.usd)
+                    ? sm_exchangeRates.rub.usd
+                    : 1;
 
                 const orGroups = rawTitleFilterText.split(/{или}/gi).map(g => g.trim()).filter(g => g);
 
@@ -18299,7 +20297,10 @@ if (headerCtn) {
                 const items = sm_resultsDiv.querySelectorAll('.salesMasterItem');
 
                 items.forEach(itemElement => {
-                    const index = Array.from(sm_resultsDiv.children).indexOf(itemElement);
+                    const index = itemElement.dataset.resultIndex !== undefined
+                        ? parseInt(itemElement.dataset.resultIndex, 10)
+                        : Array.from(sm_resultsDiv.children).indexOf(itemElement);
+
                     if (index < 0 || index >= sm_currentResults.length) {
                         itemElement.classList.add('hidden-by-filter');
                         return;
@@ -18333,11 +20334,12 @@ if (headerCtn) {
                         }
                     }
 
-                    if (!shouldHide && itemData.currentPrice !== null) {
-                        if (itemData.currentPrice < pMin || itemData.currentPrice > pMax) {
+                    const convertedPrice = itemData.currentPrice !== null ? itemData.currentPrice * currencyRate : null;
+                    if (!shouldHide && convertedPrice !== null) {
+                        if (convertedPrice < pMin || convertedPrice > pMax) {
                             shouldHide = true;
                         }
-                    } else if (!shouldHide && itemData.currentPrice === null && (pMin > 0 || pMax < Infinity)) {
+                    } else if (!shouldHide && convertedPrice === null && (pMin > 0 || pMax < Infinity)) {
                         if (!(pMin === 0 && pMax === Infinity)) {
                             shouldHide = true;
                         }
@@ -18351,7 +20353,7 @@ if (headerCtn) {
                     }
 
                     if (!shouldHide) {
-                        const discountA = itemData.discountAmount ?? 0;
+                        const discountA = (itemData.discountAmount ?? 0) * currencyRate;
                         if (discountA < daMin || discountA > daMax) {
                             shouldHide = true;
                         }
@@ -18559,10 +20561,11 @@ if (headerCtn) {
                     sm_updateStatus('Не удалось загрузить курс RUB/USD для конвертации.', false);
                 }
 
-                sm_currentResults.forEach(item => {
+                sm_currentResults.forEach((item, index) => {
                     const itemDiv = document.createElement('div');
                     itemDiv.className = 'salesMasterItem';
                     itemDiv.dataset.store = item.storeId;
+                    itemDiv.dataset.resultIndex = index;
 
                     if (item.storeId === 'steam_current_page') {
                         itemDiv.classList.add('steam-page-offer');
@@ -20118,7 +22121,7 @@ if (headerCtn) {
                 	border-top-color: #fff;
                 	width: 1em;
                 	height: 1em;
-                	animation: salesMasterSpin 1s linear infinite;
+                	animation: uiwlSpin 1s linear infinite;
                 	display: inline-block;
                 	vertical-align: middle;
                 	margin-left: 5px;
@@ -20219,7 +22222,7 @@ if (headerCtn) {
 
                                 let discountPercent = 0;
                                 const discountText = discountElement?.textContent?.trim();
-                                if (discountText && discountText !== '&nbsp;') {
+                                if (discountText && discountText !== '\u00a0' && discountText !== '&nbsp;') {
                                     const parsedPercent = sm_parsePercent(discountText);
                                     if (parsedPercent !== null) {
                                         discountPercent = parsedPercent;
@@ -20812,7 +22815,7 @@ if (headerCtn) {
                         }
 
                         // --- Шаг 2: Запрашиваем каждую страницу товара для деталей ---
-                        const detailPromises = initialResults.map(initialData =>
+                        const detailPromises = initialResults.slice(0, 8).map(initialData =>
                             new Promise(async (resolve) => {
                                 try {
                                     const productResponse = await new Promise((resolveFetch, rejectFetch) => {
@@ -21192,11 +23195,10 @@ if (headerCtn) {
                                     return;
                                 }
 
-                                const cleanedPriceText = priceText.replace(/[₽$,]/g, '');
-                                const currentPrice = sm_parsePrice(cleanedPriceText);
+                                const currentPrice = sm_parsePrice(priceText);
 
                                 if (currentPrice === null) {
-                                    sm_logError(storeModule.name, `Не удалось распарсить очищенную цену: ${cleanedPriceText}`, element.innerHTML);
+                                    sm_logError(storeModule.name, `Не удалось распарсить цену: ${priceText}`, element.innerHTML);
                                     return;
                                 }
 
@@ -21218,7 +23220,7 @@ if (headerCtn) {
                                     isAvailable: true
                                 };
 
-                                items.push(data);
+                                items.push(sm_calculateMissingValues(data));
 
                             } catch (e) {
                                 sm_logError(storeModule.name, 'Ошибка парсинга HTML элемента KeysForGamers', e);
@@ -22200,8 +24202,8 @@ if (headerCtn) {
                             try {
                                 const productName = item.name?.trim();
 
-                                const currentPrice = parseFloat(item.newPrice);
-                                let originalPrice = parseFloat(item.oldPrice);
+                                const currentPrice = sm_parsePrice(item.newPrice) ?? NaN;
+                                let originalPrice = sm_parsePrice(item.oldPrice) ?? NaN;
 
                                 if (isNaN(currentPrice)) continue;
 
@@ -22252,6 +24254,15 @@ if (headerCtn) {
             const steamAppIdCheckSM = unsafeWindow.location.pathname.match(/\/app\/(\d+)/);
             if (steamAppIdCheckSM && steamAppIdCheckSM[1]) {
                 setTimeout(sm_addSalesMasterButton, 500);
+                let smBtnObsTimer = null;
+                const smBtnObs = new MutationObserver(() => {
+                    if (document.querySelector('.salesMaster_button') || smBtnObsTimer) return;
+                    smBtnObsTimer = setTimeout(() => {
+                        smBtnObsTimer = null;
+                        if (!document.querySelector('.salesMaster_button')) sm_addSalesMasterButton();
+                    }, 250);
+                });
+                if (document.body) smBtnObs.observe(document.body, { childList: true, subtree: true });
                 sm_currentFilters = GM_getValue(SM_FILTER_STORAGE_KEY, {
                     priceMin: '',
                     priceMax: '',
@@ -22290,7 +24301,11 @@ if (headerCtn) {
                         method: "GET",
                         url: urlString,
                         onload: function(response) {
-                            if (response.responseText && response.responseText.includes(wf_ERROR_TEXT_MARKER)) {
+                            if (response.status < 200 || response.status >= 400 || !response.responseText) {
+                                resolve(true);
+                                return;
+                            }
+                            if (response.responseText.includes(wf_ERROR_TEXT_MARKER) || response.responseText.includes('Unable to load information about this item')) {
                                 resolve(true);
                             } else {
                                 resolve(false);
@@ -22336,17 +24351,19 @@ if (headerCtn) {
                 const regionsToTry = [...new Set([userDefaultRegion, ...wf_FALLBACK_REGIONS])];
 
                 for (const region of regionsToTry) {
-                    const url = new URL(originalUrl);
-                    url.searchParams.set('cc', region);
-                    url.searchParams.set('l', wf_LANGUAGE);
-                    const newUrlString = url.toString();
+                    try {
+                        const url = new URL(originalUrl);
+                        url.searchParams.set('cc', region);
+                        url.searchParams.set('l', wf_LANGUAGE);
+                        const newUrlString = url.toString();
 
-                    const isStillBlocked = await wf_isUrlBlocked(newUrlString);
-                    if (!isStillBlocked) {
-                        if (iframe.src) iframe.src = newUrlString;
-                        if (iframe.dataset.src) iframe.dataset.src = newUrlString;
-                        return;
-                    }
+                        const isStillBlocked = await wf_isUrlBlocked(newUrlString);
+                        if (!isStillBlocked) {
+                            if (iframe.src) iframe.src = newUrlString;
+                            if (iframe.dataset.src) iframe.dataset.src = newUrlString;
+                            return;
+                        }
+                    } catch (e) {}
                 }
 
                 const fallbackElement = wf_createFallbackElement();
@@ -22415,9 +24432,30 @@ if (headerCtn) {
                 { id: 'atmos', name: 'Атмосфера' }
             ];
 
+            function ugn_escapeHtml(s) {
+                return String(s ?? '')
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;');
+            }
+
             function loadDb() {
                 const data = GM_getValue(DB_KEY, "{}");
-                try { ugn_db = JSON.parse(data); } catch(e) { ugn_db = {}; }
+                try {
+                    const parsed = typeof data === 'string' ? JSON.parse(data) : data;
+                    ugn_db = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+                } catch (e) {
+                    ugn_db = {};
+                }
+            }
+
+            function ugn_syncPageBtnHighlight() {
+                if (!pageAppId) return;
+                const btn = document.querySelector('.ugn_button .btnv6_blue_hoverfade');
+                if (!btn) return;
+                if (ugn_db[pageAppId]) btn.classList.add('ugn-btn-has-note');
+                else btn.classList.remove('ugn-btn-has-note');
             }
 
             function saveDb() {
@@ -22544,8 +24582,8 @@ if (headerCtn) {
                 if (!appIdMatch) return;
                 pageAppId = appIdMatch[1];
 
-                const titleEl = document.getElementById('appHubAppName');
-                if (titleEl) pageAppName = titleEl.textContent.trim();
+                const titleEl = document.querySelector('#appHubAppName, .apphub_AppName');
+                if (titleEl?.textContent) pageAppName = titleEl.textContent.trim();
 
                 const imgEl = document.querySelector('.game_header_image_full');
                 pageAppHeader = imgEl ? imgEl.src : `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${pageAppId}/header.jpg`;
@@ -22706,7 +24744,8 @@ if (headerCtn) {
                         if (e.target.classList.contains('ugn-star')) {
                             const row = e.target.closest('.ugn-criterion');
                             const key = row.dataset.key;
-                            tempCriteria[key] = parseInt(e.target.dataset.val);
+                            const val = parseInt(e.target.dataset.val, 10);
+                            tempCriteria[key] = tempCriteria[key] === val ? 0 : val;
                             ugn_updateStarsUI(row.querySelector('.ugn-stars'), tempCriteria[key]);
                             ugn_calcAverage();
                             ugn_triggerAutosave();
@@ -22730,9 +24769,9 @@ if (headerCtn) {
 
                 const existing = ugn_db[editAppId] || { text: '', criteria: { gfx:0, story:0, gameplay:0, audio:0, atmos:0 }, manualScore: '' };
                 document.getElementById('ugn-note-text').value = existing.text || '';
-                document.getElementById('ugn-score-val').value = existing.manualScore || '';
+                document.getElementById('ugn-score-val').value = (existing.manualScore !== undefined && existing.manualScore !== '') ? String(existing.manualScore) : '';
 
-                tempCriteria = existing.criteria || { gfx:0, story:0, gameplay:0, audio:0, atmos:0 };
+                tempCriteria = { gfx: 0, story: 0, gameplay: 0, audio: 0, atmos: 0, ...(existing.criteria || {}) };
                 document.querySelectorAll('.ugn-criterion').forEach(row => {
                     const key = row.dataset.key;
                     ugn_updateStarsUI(row.querySelector('.ugn-stars'), tempCriteria[key] || 0);
@@ -22896,16 +24935,17 @@ if (headerCtn) {
 
                 ugn_galleryItems.sort((a, b) => {
                     const getCrit = (item, c) => item.criteria ? (item.criteria[c] || 0) : 0;
+                    const numManual = (item) => (typeof item.manualScore === 'number' ? item.manualScore : -1);
 
                     switch(sortMode) {
-                        case 'name_asc': return a.name.localeCompare(b.name);
-                        case 'name_desc': return b.name.localeCompare(a.name);
+                        case 'name_asc': return String(a.name || '').localeCompare(String(b.name || ''), 'ru');
+                        case 'name_desc': return String(b.name || '').localeCompare(String(a.name || ''), 'ru');
                         case 'date_desc': return (b.updated || 0) - (a.updated || 0);
                         case 'date_asc': return (a.updated || 0) - (b.updated || 0);
                         case 'avg_desc': return (b.avgScore || 0) - (a.avgScore || 0);
                         case 'avg_asc': return (a.avgScore || 0) - (b.avgScore || 0);
-                        case 'manual_desc': return (b.manualScore || 0) - (a.manualScore || 0);
-                        case 'manual_asc': return (a.manualScore || 0) - (b.manualScore || 0);
+                        case 'manual_desc': return numManual(b) - numManual(a);
+                        case 'manual_asc': return numManual(a) - numManual(b);
                         case 'gfx_desc': return getCrit(b, 'gfx') - getCrit(a, 'gfx');
                         case 'gfx_asc': return getCrit(a, 'gfx') - getCrit(b, 'gfx');
                         case 'story_desc': return getCrit(b, 'story') - getCrit(a, 'story');
@@ -22945,23 +24985,30 @@ if (headerCtn) {
                     const manualStr = item.manualScore !== '' ? `<span style="color:#66c0f4;">Оценка: ${item.manualScore}/100</span>` : '<span style="color:#8f98a0;">Без оценки</span>';
 
                     card.innerHTML = `
-                        <button class="ugn-card-delete" title="Удалить заметку">🗑️</button>
-                        <img src="${imgSrc}" onerror="this.src='${fallbackSrc}'" loading="lazy">
+                        <button type="button" class="ugn-card-delete" title="Удалить заметку">🗑️</button>
+                        <img src="${ugn_escapeHtml(imgSrc)}" loading="lazy">
                         <div class="ugn-card-body">
-                            <div class="ugn-card-title" title="${item.name}">${item.name}</div>
+                            <div class="ugn-card-title" title="${ugn_escapeHtml(item.name)}">${ugn_escapeHtml(item.name)}</div>
                             <div class="ugn-card-stats">
                                 ${avgStr}
                                 ${manualStr}
                             </div>
-                            <div class="ugn-card-desc">${item.text || '<i>Нет текстовой заметки</i>'}</div>
+                            <div class="ugn-card-desc">${item.text ? ugn_escapeHtml(item.text) : '<i>Нет текстовой заметки</i>'}</div>
                         </div>
                     `;
+
+                    const imgEl = card.querySelector('img');
+                    imgEl.onerror = function() {
+                        this.onerror = null;
+                        this.src = fallbackSrc;
+                    };
 
                     card.querySelector('.ugn-card-delete').onclick = (e) => {
                         e.stopPropagation();
                         if (confirm(`Удалить заметку для игры "${item.name}"?`)) {
                             delete ugn_db[item.id];
                             saveDb();
+                            ugn_syncPageBtnHighlight();
                             ugn_galleryLimit = UGN_CHUNK_SIZE;
                             document.getElementById('ugn-gallery-grid').innerHTML = '';
                             ugn_sortAndRenderGallery();
@@ -23017,10 +25064,11 @@ if (headerCtn) {
                 document.getElementById('ugn-import-submit').onclick = () => {
                     try {
                         const importedData = JSON.parse(document.getElementById('ugn-import-textarea').value);
-                        if (typeof importedData !== 'object' || importedData === null) throw new Error();
+                        if (typeof importedData !== 'object' || importedData === null || Array.isArray(importedData)) throw new Error();
 
                         Object.assign(ugn_db, importedData);
                         saveDb();
+                        ugn_syncPageBtnHighlight();
                         modal.remove();
 
                         ugn_galleryLimit = UGN_CHUNK_SIZE;
@@ -23040,14 +25088,27 @@ if (headerCtn) {
                 ugn_addStyles();
                 setTimeout(ugn_injectButton, 800);
 
+                let ugnObsTimer = null;
                 const observer = new MutationObserver(() => {
-                    if (!document.querySelector('.ugn_button')) {
-                        ugn_injectButton();
-                    }
+                    if (document.querySelector('.ugn_button') || ugnObsTimer) return;
+                    ugnObsTimer = setTimeout(() => {
+                        ugnObsTimer = null;
+                        if (!document.querySelector('.ugn_button')) ugn_injectButton();
+                    }, 250);
                 });
 
                 const observeTarget = document.querySelector('.game_page_background') || document.body;
-                observer.observe(observeTarget, { childList: true, subtree: true });
+                if (observeTarget) observer.observe(observeTarget, { childList: true, subtree: true });
+
+                document.addEventListener('keydown', (e) => {
+                    if (e.key !== 'Escape') return;
+                    const imp = document.getElementById('ugn-import-modal');
+                    const gal = document.getElementById('ugn-gallery-modal');
+                    const ed = document.getElementById('ugn-editor-modal');
+                    if (imp) imp.remove();
+                    else if (gal && gal.style.display === 'flex') gal.style.display = 'none';
+                    else if (ed && ed.style.display === 'flex') ugn_closeAndSaveEditor(ed);
+                });
             }
 
             if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ugn_init);
@@ -23067,7 +25128,7 @@ if (headerCtn) {
             const loginPromptP = queueActionsCtn.querySelector('p');
             const loginPromptA = loginPromptP ? loginPromptP.querySelector('a[href*="/login/"]') : null;
 
-            if (!window.IS_USE_INCOGNITO && !loginPromptA) {
+            if (!(window.IS_USE_INCOGNITO || unsafeWindow.IS_USE_INCOGNITO) && !loginPromptA) {
                 return;
             }
 
@@ -23081,8 +25142,13 @@ if (headerCtn) {
             let uiwl_galleryLimit = 0;
 
             function getUiwlDb() {
-                try { return JSON.parse(GM_getValue(UIWL_DB_KEY, "{}")); }
-                catch(e) { return {}; }
+                try {
+                    const raw = GM_getValue(UIWL_DB_KEY, "{}");
+                    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+                    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+                } catch (e) {
+                    return {};
+                }
             }
 
             function saveToUiwlDb(id, data) {
@@ -23102,12 +25168,13 @@ if (headerCtn) {
             }
 
             function getAppMetaFromPage() {
-                const name = document.querySelector('#appHubAppName')?.textContent.trim() || `App ${appId}`;
+                const name = document.querySelector('#appHubAppName, .apphub_AppName')?.textContent?.trim() || `App ${appId}`;
                 const headerUrl = document.querySelector('.game_header_image_full')?.src || `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${appId}/header.jpg`;
                 return { name, headerUrl };
             }
 
             GM_addStyle(`
+                @keyframes uiwlSpin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
                 #queueActionsCtn.uiwl-fixed-layout { justify-content: flex-start !important; }
 
                 .uiwl-modal-overlay { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0,0,0,0.85); z-index: 100000; display: none; align-items: center; justify-content: center; backdrop-filter: blur(4px); font-family: "Motiva Sans", sans-serif;}
@@ -23224,6 +25291,9 @@ if (headerCtn) {
 
                     modal.querySelector('.uiwl-close-btn').onclick = () => modal.style.display = 'none';
                     modal.onclick = (e) => { if (e.target === modal) modal.style.display = 'none'; };
+                    document.addEventListener('keydown', (e) => {
+                        if (e.key === 'Escape' && modal && modal.style.display === 'flex') modal.style.display = 'none';
+                    });
 
                     const grid = modal.querySelector('#uiwl-gallery-grid');
                     grid.addEventListener('scroll', function() {
@@ -23490,11 +25560,36 @@ if (headerCtn) {
                 return match ? match[1] : null;
             }
 
+            async function copyTextSafe(val) {
+                try {
+                    if (navigator.clipboard?.writeText) {
+                        await navigator.clipboard.writeText(val);
+                        return true;
+                    }
+                } catch (e) {}
+                try {
+                    const ta = document.createElement('textarea');
+                    ta.value = val;
+                    ta.style.position = 'fixed';
+                    ta.style.opacity = '0';
+                    document.body.appendChild(ta);
+                    ta.focus();
+                    ta.select();
+                    const ok = document.execCommand('copy');
+                    ta.remove();
+                    return ok;
+                } catch (e) {
+                    return false;
+                }
+            }
+
             function createButton(href, tooltipText, svgHtml) {
                 const link = document.createElement('a');
                 link.className = 'btnv6_blue_hoverfade btn_medium';
                 link.href = href;
                 link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.title = tooltipText;
 
                 const span = document.createElement('span');
                 span.dataset.tooltipText = tooltipText;
@@ -23529,6 +25624,8 @@ if (headerCtn) {
                 if (window.location.hostname.includes('store.steampowered.com')) {
                     copyButton = createButton('#', 'Копировать английское название', COPY_SVG);
                     copyButton.id = 'use_copy_eng_name_btn';
+                    copyButton.removeAttribute('target');
+                    copyButton.removeAttribute('rel');
                     copyButton.addEventListener('click', (e) => {
                         e.preventDefault();
 
@@ -23537,8 +25634,8 @@ if (headerCtn) {
                         if (img.src.includes("77dd77")) return;
 
                         const apiUrl = `https://api.steampowered.com/IStoreBrowseService/GetItems/v1?input_json=${encodeURIComponent(JSON.stringify({
-                            ids: [{ appid: parseInt(appId) }],
-                            context: { language: "english", country_code: "US" },
+                            ids: [{ appid: parseInt(appId, 10) }],
+                            context: { language: "english", country_code: "US", steam_realm: 1 },
                             data_request: { include_basic_info: true }
                         }))}`;
 
@@ -23550,12 +25647,13 @@ if (headerCtn) {
                                 try {
                                     if (response.status === 200 && response.responseText) {
                                         const data = JSON.parse(response.responseText);
-                                        const gameName = data?.response?.store_items?.[0]?.name;
+                                        const gameName = useUnescapeHtml(data?.response?.store_items?.[0]?.name || '').trim();
                                         if (gameName) {
-                                            navigator.clipboard.writeText(gameName).then(() => {
+                                            copyTextSafe(gameName).then((ok) => {
+                                                if (!ok) return;
                                                 img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(CHECK_SVG)}`;
                                                 setTimeout(() => { img.src = originalSrc; }, 2000);
-                                            }).catch(err => console.error('[ExternalLinksEnhancer] Ошибка копирования:', err));
+                                            });
                                         } else { console.error('[ExternalLinksEnhancer] Имя не найдено в API:', data); }
                                     } else { console.error('[ExternalLinksEnhancer] Ошибка API:', response.status); }
                                 } catch (e) { console.error('[ExternalLinksEnhancer] Ошибка парсинга JSON:', e, response.responseText); }
@@ -23613,20 +25711,52 @@ if (headerCtn) {
                 }
             }
 
-            const observer = new MutationObserver((mutations, obs) => {
-                const container = document.querySelector('.apphub_OtherSiteInfo');
-                if (container) {
-                    obs.disconnect();
-                    setTimeout(addLinks, 500);
+            function dedupeExternalLinks(container) {
+                if (!container) return;
+                if (container.querySelector('a[href*="pcgamingwiki.com"]:not(.use_pcgw_btn)')) {
+                    container.querySelectorAll('.use_pcgw_btn').forEach(el => el.remove());
                 }
-            });
+                if (container.querySelector('a[href*="steamdb.info"]:not(.use_steamdb_btn)')) {
+                    container.querySelectorAll('.use_steamdb_btn').forEach(el => el.remove());
+                }
+            }
 
-            observer.observe(document.body, {
-                childList: true,
-                subtree: true
-            });
+            function initExternalLinksWithDedupe(container) {
+                setTimeout(() => {
+                    addLinks();
+                    dedupeExternalLinks(container);
+                }, 700);
 
-            setTimeout(addLinks, 2500);
+                const extObs = new MutationObserver(() => dedupeExternalLinks(container));
+                extObs.observe(container, { childList: true });
+                setTimeout(() => extObs.disconnect(), 10000);
+            }
+
+            const existingContainer = document.querySelector('.apphub_OtherSiteInfo');
+            if (existingContainer) {
+                initExternalLinksWithDedupe(existingContainer);
+            } else {
+                const observer = new MutationObserver((mutations, obs) => {
+                    const container = document.querySelector('.apphub_OtherSiteInfo');
+                    if (container) {
+                        obs.disconnect();
+                        initExternalLinksWithDedupe(container);
+                    }
+                });
+
+                if (document.body) {
+                    observer.observe(document.body, {
+                        childList: true,
+                        subtree: true
+                    });
+                }
+
+                setTimeout(() => {
+                    observer.disconnect();
+                    const c = document.querySelector('.apphub_OtherSiteInfo');
+                    if (c) initExternalLinksWithDedupe(c);
+                }, 4000);
+            }
         })();
     }
 
@@ -23654,13 +25784,20 @@ if (headerCtn) {
                 pauseInterval: null
             };
 
+            function aic_resolveSessionId() {
+                const fromGlobal = typeof unsafeWindow !== 'undefined' ? unsafeWindow.g_sessionID : window.g_sessionID;
+                if (typeof fromGlobal === 'string' && fromGlobal.length > 0) return fromGlobal;
+                const m = document.cookie.match(/(?:^|;\s*)sessionid=([^;]+)/);
+                return m ? decodeURIComponent(m[1]) : '';
+            }
+
             function aic_log(message, type = 'info') {
                 const consoleEl = document.getElementById('aic-console');
                 if (!consoleEl) return;
                 const time = new Date().toLocaleTimeString('ru-RU', { hour12: false });
                 const line = document.createElement('div');
                 line.className = `aic-log-msg aic-log-${type}`;
-                line.innerHTML = `[${time}] ${message}`;
+                line.textContent = `[${time}] ${message}`;
                 consoleEl.appendChild(line);
                 consoleEl.scrollTop = consoleEl.scrollHeight;
             }
@@ -23790,12 +25927,15 @@ if (headerCtn) {
                     let isDragging = false, startX, startY, initialX, initialY;
 
                     header.addEventListener('mousedown', (e) => {
-                        if(e.target.tagName === 'BUTTON') return;
+                        if (e.target.tagName === 'BUTTON') return;
                         isDragging = true;
                         startX = e.clientX;
                         startY = e.clientY;
-                        initialX = modal.offsetLeft;
-                        initialY = modal.offsetTop;
+                        const rect = modal.getBoundingClientRect();
+                        initialX = rect.left;
+                        initialY = rect.top;
+                        modal.style.left = `${rect.left}px`;
+                        modal.style.top = `${rect.top}px`;
                         modal.style.transform = 'none';
                     });
                     document.addEventListener('mousemove', (e) => {
@@ -23824,7 +25964,7 @@ if (headerCtn) {
                     });
                 }
 
-                aic_State.sessionID = typeof unsafeWindow !== 'undefined' ? unsafeWindow.g_sessionID : window.g_sessionID;
+                aic_State.sessionID = aic_resolveSessionId();
                 modal.style.display = 'flex';
             }
 
@@ -23839,15 +25979,16 @@ if (headerCtn) {
                     const resp = await new Promise((resolve, reject) => {
                         GM_xmlhttpRequest({
                             method: 'GET',
-                            url: 'https://store.steampowered.com/dynamicstore/userdata/',
+                            url: `https://store.steampowered.com/dynamicstore/userdata/?_t=${Date.now()}`,
                             onload: resolve,
                             onerror: reject
                         });
                     });
 
+                    if (resp.status < 200 || resp.status >= 400) throw new Error(`HTTP ${resp.status}`);
                     const data = JSON.parse(resp.responseText);
                     if (data && data.rgIgnoredApps) {
-                        aic_State.ignoredAppIds = Object.keys(data.rgIgnoredApps).map(Number);
+                        aic_State.ignoredAppIds = Object.keys(data.rgIgnoredApps).map(Number).filter(n => n > 0);
                         document.getElementById('aic-stat-total').textContent = aic_State.ignoredAppIds.length;
                         aic_log(`Найдено ${aic_State.ignoredAppIds.length} скрытых игр. Начинаем сбор статистики...`, 'info');
 
@@ -23887,14 +26028,18 @@ if (headerCtn) {
                             });
                         });
 
-                        const data = JSON.parse(response.responseText);
-                        if (data.response && data.response.store_items) {
-                            data.response.store_items.forEach(item => {
-                                aic_State.gameData.set(item.id, {
-                                    reviews: item.reviews?.summary_filtered?.review_count || 0,
-                                    rating: item.reviews?.summary_filtered?.percent_positive || 0
+                        if (response.status < 200 || response.status >= 400) {
+                            aic_log(`Ошибка HTTP ${response.status} при обработке пачки ID.`, 'error');
+                        } else {
+                            const data = JSON.parse(response.responseText);
+                            if (data.response && Array.isArray(data.response.store_items)) {
+                                data.response.store_items.forEach(item => {
+                                    aic_State.gameData.set(Number(item.id), {
+                                        reviews: Number(item.reviews?.summary_filtered?.review_count) || 0,
+                                        rating: Number(item.reviews?.summary_filtered?.percent_positive) || 0
+                                    });
                                 });
-                            });
+                            }
                         }
 
                         document.getElementById('aic-stat-fetched').textContent = aic_State.gameData.size;
@@ -23917,10 +26062,12 @@ if (headerCtn) {
             function aic_updateMatchedCount() {
                 if (aic_State.isProcessing) return;
 
-                const minRev = parseInt(document.getElementById('aic-min-rev').value) || 0;
-                const maxRev = parseInt(document.getElementById('aic-max-rev').value) || Infinity;
-                const minRat = parseInt(document.getElementById('aic-min-rat').value) || 0;
-                const maxRat = parseInt(document.getElementById('aic-max-rat').value) || 100;
+                const minRev = parseInt(document.getElementById('aic-min-rev').value, 10) || 0;
+                const maxRevRaw = parseInt(document.getElementById('aic-max-rev').value, 10);
+                const maxRev = Number.isNaN(maxRevRaw) ? Infinity : maxRevRaw;
+                const minRat = parseInt(document.getElementById('aic-min-rat').value, 10) || 0;
+                const maxRatRaw = parseInt(document.getElementById('aic-max-rat').value, 10);
+                const maxRat = Number.isNaN(maxRatRaw) ? 100 : maxRatRaw;
 
                 aic_State.matchedIds = [];
 
@@ -23937,6 +26084,11 @@ if (headerCtn) {
 
             function aic_startProcessing() {
                 if (aic_State.matchedIds.length === 0) return;
+                aic_State.sessionID = aic_resolveSessionId();
+                if (!aic_State.sessionID) {
+                    aic_log('Не найден sessionid Steam. Перезагрузите страницу.', 'error');
+                    return;
+                }
 
                 aic_State.isProcessing = true;
                 aic_State.processedCount = 0;
@@ -23968,7 +26120,7 @@ if (headerCtn) {
                         GM_xmlhttpRequest({
                             method: "POST",
                             url: "https://store.steampowered.com/recommended/ignorerecommendation/",
-                            data: `sessionid=${aic_State.sessionID}&appid=${appId}&remove=1&snr=1_account_notinterested_`,
+                            data: `sessionid=${encodeURIComponent(aic_State.sessionID)}&appid=${appId}&remove=1&snr=1_account_notinterested_`,
                             headers: { "Content-Type": "application/x-www-form-urlencoded" },
                             onload: function(res) {
                                 if (res.status === 200) resolve();
@@ -24064,6 +26216,2378 @@ if (headerCtn) {
 
         })();
     }
+
+    // Модуль «Умная корзина» (/cart/) | https://store.steampowered.com/cart/
+    if (scriptsConfig.smartCart && /^\/cart\/?$/i.test(unsafeWindow.location.pathname)) {
+        (function() {
+            'use strict';
+
+            const BTN_CLASS = 'bsh-smart-cart-btn';
+            const MODAL_ID = 'bsh-smart-cart-modal';
+
+            function scEscapeHtml(s) {
+                return String(s ?? '')
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;');
+            }
+
+            function scGetCookie(name) {
+                const m = document.cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
+                return m ? decodeURIComponent(m[1]) : '';
+            }
+
+            function scGetSessionId() {
+                return (typeof unsafeWindow !== 'undefined' && unsafeWindow.g_sessionID) || scGetCookie('sessionid');
+            }
+
+            function scFetchApiJson(url) {
+                return new Promise((resolve) => {
+                    GM_xmlhttpRequest({
+                        method: 'GET',
+                        url,
+                        timeout: 15000,
+                        onload: (res) => {
+                            if (res.status >= 200 && res.status < 400 && res.responseText) {
+                                try { resolve(JSON.parse(res.responseText)); return; } catch (e) {}
+                            }
+                            resolve(null);
+                        },
+                        onerror: () => resolve(null),
+                        ontimeout: () => resolve(null)
+                    });
+                });
+            }
+
+            let scCachedCountryCode = '';
+
+            function scGetCountryCode() {
+                if (scCachedCountryCode) return scCachedCountryCode;
+                try {
+                    const rawCfg = document.getElementById('application_config')?.getAttribute('data-config');
+                    if (rawCfg) {
+                        const cfg = JSON.parse(rawCfg);
+                        if (typeof cfg?.COUNTRY === 'string' && /^[A-Z]{2}$/i.test(cfg.COUNTRY)) {
+                            scCachedCountryCode = cfg.COUNTRY.toUpperCase();
+                            return scCachedCountryCode;
+                        }
+                    }
+                } catch (e) {}
+                const raw = scGetCookie('steamCountry');
+                const m = raw.match(/^([A-Z]{2})/i);
+                if (m) {
+                    scCachedCountryCode = m[1].toUpperCase();
+                    return scCachedCountryCode;
+                }
+                return 'RU';
+            }
+
+            async function scResolveCountryCode() {
+                if (scCachedCountryCode) return scCachedCountryCode;
+                const fromDomOrCookie = scGetCountryCode();
+                if (scCachedCountryCode) return fromDomOrCookie;
+
+                for (const url of ['https://store.steampowered.com/account/', 'https://store.steampowered.com/']) {
+                    try {
+                        const res = await fetch(url, { credentials: 'include' });
+                        if (!res.ok) continue;
+                        const html = await res.text();
+                        const m =
+                            html.match(/COUNTRY(?:&quot;|")\s*:\s*(?:&quot;|")([A-Z]{2})(?:&quot;|")/i) ||
+                            html.match(/country_code(?:&quot;|")\s*:\s*(?:&quot;|")([A-Z]{2})(?:&quot;|")/i);
+                        if (m?.[1]) {
+                            scCachedCountryCode = m[1].toUpperCase();
+                            return scCachedCountryCode;
+                        }
+                    } catch (e) {}
+                }
+                scCachedCountryCode = 'RU';
+                return scCachedCountryCode;
+            }
+
+            function scGetBudgetConfig(symbol) {
+                if (symbol === '₸') return { defaultBudget: 10000, step: 500, min: 500, presets: [3000, 6000, 12000, 25000] };
+                if (symbol === '₴') return { defaultBudget: 1000, step: 50, min: 50, presets: [300, 600, 1200, 2500] };
+                if (symbol === 'руб.') return { defaultBudget: 1500, step: 100, min: 50, presets: [500, 1000, 2000, 3500] };
+                if (symbol === '$' || symbol === '€' || symbol === '£') {
+                    return { defaultBudget: 25, step: 5, min: 5, presets: [10, 25, 50, 100] };
+                }
+                return { defaultBudget: 1000, step: 50, min: 10, presets: [300, 600, 1200, 2500] };
+            }
+
+            function scFormatMoney(cents, symbol) {
+                const neg = cents < 0;
+                const val = Math.abs(cents) / 100;
+                const formatted = Number.isInteger(val)
+                    ? val.toLocaleString('ru-RU')
+                    : val.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                const body = symbol === '$' || symbol === '€' || symbol === '£' ? `${symbol}${formatted}` : `${formatted} ${symbol}`;
+                return neg ? `-${body}` : body;
+            }
+
+            function scDetectCurrencySymbol(sampleFormatted, ccOverride) {
+                if (sampleFormatted) {
+                    if (/руб/i.test(sampleFormatted)) return 'руб.';
+                    if (/₴|uah/i.test(sampleFormatted)) return '₴';
+                    if (/₸|kzt/i.test(sampleFormatted)) return '₸';
+                    if (/€/.test(sampleFormatted)) return '€';
+                    if (/£/.test(sampleFormatted)) return '£';
+                    if (/\$/.test(sampleFormatted)) return '$';
+                    const extracted = sampleFormatted.replace(/[\d\s.,\u00A0-]/g, '').trim();
+                    if (extracted) return extracted;
+                }
+                const cc = ccOverride || scGetCountryCode();
+                if (cc === 'RU') return 'руб.';
+                if (cc === 'UA') return '₴';
+                if (cc === 'KZ') return '₸';
+                return '$';
+            }
+
+            function scExtractSelfPackageOption(item) {
+                const opts = Array.isArray(item?.purchase_options) ? item.purchase_options : [];
+                const selfPkg =
+                    item?.self_purchase_option ||
+                    opts.find((o) => o?.packageid && !o?.bundleid && Number(o?.final_price_in_cents || 0) > 0) ||
+                    opts.find((o) => o?.packageid && !o?.bundleid) ||
+                    (item?.best_purchase_option?.packageid && !item?.best_purchase_option?.bundleid ? item.best_purchase_option : null);
+
+                return {
+                    pkgId: Number(selfPkg?.packageid || 0),
+                    priceCents: Number(selfPkg?.final_price_in_cents || 0),
+                    discountPct: Number(selfPkg?.discount_pct || 0),
+                    formatted: String(selfPkg?.formatted_final_price || '')
+                };
+            }
+
+            async function scFetchUserData() {
+                try {
+                    const res = await fetch(`https://store.steampowered.com/dynamicstore/userdata/?_t=${Date.now()}`, { credentials: 'include' });
+                    if (res.ok) {
+                        const data = await res.json();
+                        return {
+                            ownedApps: new Set((data?.rgOwnedApps || []).map(Number)),
+                            ownedPackages: new Set((data?.rgOwnedPackages || []).map(Number)),
+                            wishlistApps: Array.isArray(data?.rgWishlist) ? data.rgWishlist.map(Number) : []
+                        };
+                    }
+                } catch (e) {}
+                return { ownedApps: new Set(), ownedPackages: new Set(), wishlistApps: [] };
+            }
+
+            async function scFetchWebApiToken() {
+                try {
+                    const res = await fetch('https://store.steampowered.com/account/', { credentials: 'include' });
+                    if (!res.ok) return '';
+                    const html = await res.text();
+                    const m =
+                        html.match(/data-loyalty_webapi_token="([^"]+)"/) ||
+                        html.match(/"webapi_token"\s*:\s*"([^"]+)"/);
+                    if (!m?.[1]) return '';
+                    const decoded = m[1].replace(/&quot;/g, '"');
+                    try { return JSON.parse(decoded); } catch (e) { return decoded.replace(/^"|"$/g, ''); }
+                } catch (e) {
+                    return '';
+                }
+            }
+
+            async function scReadCartEntries() {
+                const token = await scFetchWebApiToken();
+                if (token) {
+                    const json = await scFetchApiJson(`https://api.steampowered.com/IAccountCartService/GetCart/v1/?access_token=${encodeURIComponent(token)}`);
+                    const cart = json?.response?.cart;
+                    const lineItems = Array.isArray(cart?.line_items) ? cart.line_items : [];
+                    if (lineItems.length > 0) {
+                        const entries = [];
+                        let skippedGiftsCount = 0;
+                        let totalCents = 0;
+                        for (const li of lineItems) {
+                            if (li?.flags?.is_gift) {
+                                skippedGiftsCount++;
+                                continue;
+                            }
+                            const cents = Number(li?.price_when_added?.amount_in_cents || 0);
+                            if (li?.bundleid) {
+                                entries.push({ type: 'bundle', id: Number(li.bundleid), priceCents: cents });
+                                totalCents += cents;
+                            } else if (li?.packageid) {
+                                entries.push({ type: 'package', id: Number(li.packageid), priceCents: cents });
+                                totalCents += cents;
+                            }
+                        }
+                        const subtotal = Number(cart?.subtotal?.amount_in_cents || 0);
+                        return {
+                            entries,
+                            currentTotalCents: skippedGiftsCount === 0 && subtotal > 0 ? subtotal : totalCents,
+                            skippedGiftsCount,
+                            source: 'api'
+                        };
+                    }
+                }
+
+                const entries = [];
+                const seen = new Set();
+                const links = Array.from(document.querySelectorAll('a[href*="/bundle/"], a[href*="/app/"]'));
+                for (const a of links) {
+                    if (a.closest('#global_header, #footer, .responsive_page_menu_ctn, [class*="ImpressionTrackedElement"]')) continue;
+                    const bundleMatch = a.href.match(/\/bundle\/(\d+)/);
+                    const appMatch = a.href.match(/\/app\/(\d+)/);
+                    if (bundleMatch) {
+                        const id = Number(bundleMatch[1]);
+                        if (!seen.has(`b:${id}`)) {
+                            seen.add(`b:${id}`);
+                            entries.push({ type: 'bundle', id, priceCents: 0 });
+                        }
+                    } else if (appMatch) {
+                        const id = Number(appMatch[1]);
+                        if (!seen.has(`a:${id}`)) {
+                            seen.add(`a:${id}`);
+                            entries.push({ type: 'package', id: -id, priceCents: 0 });
+                        }
+                    }
+                }
+                return { entries, currentTotalCents: 0, skippedGiftsCount: 0, source: 'dom' };
+            }
+
+            async function scFetchGetItems(ids, cc, includeAllPurchaseOptions = false, onChunk) {
+                if (ids.length === 0) return [];
+                const out = [];
+                const chunkSize = 50;
+                for (let i = 0; i < ids.length; i += chunkSize) {
+                    const chunk = ids.slice(i, i + chunkSize);
+                    const input = JSON.stringify({
+                        ids: chunk,
+                        context: { language: 'russian', country_code: cc, steam_realm: 1 },
+                        data_request: { include_all_purchase_options: includeAllPurchaseOptions }
+                    });
+                    const json = await scFetchApiJson(`https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json=${encodeURIComponent(input)}`);
+                    if (Array.isArray(json?.response?.store_items)) out.push(...json.response.store_items);
+                    onChunk?.(Math.min(i + chunkSize, ids.length), ids.length);
+                }
+                return out;
+            }
+
+            async function scResolveBundles(bundleIds, cc, onChunk) {
+                const map = {};
+                const unique = Array.from(new Set(bundleIds.filter((n) => n > 0)));
+                const chunkSize = 30;
+                for (let i = 0; i < unique.length; i += chunkSize) {
+                    const chunk = unique.slice(i, i + chunkSize);
+                    try {
+                        const res = await fetch(`https://store.steampowered.com/actions/ajaxresolvebundles?bundleids=${chunk.join(',')}&cc=${cc}&l=russian`, { credentials: 'include' });
+                        if (res.ok) {
+                            const arr = await res.json();
+                            if (Array.isArray(arr)) {
+                                for (const b of arr) {
+                                    if (b?.bundleid) map[Number(b.bundleid)] = b;
+                                }
+                            }
+                        }
+                    } catch (e) {}
+                    onChunk?.(Math.min(i + chunkSize, unique.length), unique.length);
+                }
+                return map;
+            }
+
+            async function scFetchExactBundleData(bundleId, ownedPackages, ownedApps) {
+                try {
+                    const res = await fetch(`https://store.steampowered.com/bundle/${bundleId}/?l=russian`, { credentials: 'include' });
+                    if (!res.ok) return null;
+                    const html = await res.text();
+                    const m = html.match(/data-ds-bundle-data="([^"]+)"/);
+                    if (!m?.[1]) return null;
+                    const data = JSON.parse(m[1].replace(/&quot;/g, '"'));
+                    const mustSet = Boolean(data?.m_bMustPurchaseAsSet);
+                    const items = Array.isArray(data?.m_rgItems) ? data.m_rgItems : [];
+                    if (items.length === 0) return null;
+
+                    let sumCents = 0;
+                    const unownedPkgIds = [];
+                    const unownedAppIds = [];
+                    const unownedItems = [];
+
+                    for (const it of items) {
+                        const pkgId = Number(it.m_nPackageID || 0);
+                        const appIds = Array.isArray(it.m_rgIncludedAppIDs) ? it.m_rgIncludedAppIDs.map(Number) : [];
+                        const isOwned = (pkgId > 0 && ownedPackages.has(pkgId)) || (appIds.length > 0 && appIds.every((a) => ownedApps.has(a)));
+                        if (!isOwned) {
+                            const raw = it.m_nFinalPriceWithBundleDiscount ?? it.m_nFinalPriceInCents ?? 0;
+                            const cents = Number(raw);
+                            unownedPkgIds.push(pkgId);
+                            appIds.forEach((a) => unownedAppIds.push(a));
+                            unownedItems.push({ pkgId, appIds, finalWithBundleCents: cents });
+                            sumCents += cents;
+                        }
+                    }
+                    return { priceCents: sumCents, unownedPkgIds, unownedAppIds, unownedItems, mustPurchaseAsSet: mustSet };
+                } catch (e) {
+                    return null;
+                }
+            }
+
+            async function scRunConcurrent(items, limit, workerFn) {
+                const queue = [...items];
+                const count = Math.min(limit, queue.length);
+                await Promise.all(
+                    Array.from({ length: count }, async () => {
+                        while (queue.length > 0) {
+                            const next = queue.shift();
+                            await workerFn(next);
+                        }
+                    })
+                );
+            }
+
+            async function scAddCandidateToCart(cand) {
+                const sessionid = scGetSessionId();
+                if (!sessionid) return false;
+                const body = new URLSearchParams();
+                body.set('action', 'add_to_cart');
+                body.set('sessionid', sessionid);
+                if (cand.type === 'bundle') body.set('bundleid', String(cand.id));
+                else body.set('subid', String(cand.id));
+
+                const res = await fetch('https://store.steampowered.com/cart/addtocart', {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: body.toString()
+                });
+                return res.ok;
+            }
+
+            // --- Solvers ---
+            function scSolveDisjointSetCover(targetIds, options) {
+                const n = targetIds.length;
+                if (n === 0) return [];
+                const idxMap = new Map();
+                targetIds.forEach((id, i) => idxMap.set(id, i));
+
+                const valid = options
+                    .map((o) => {
+                        let mask = 0;
+                        for (const id of o.coveredIds) {
+                            const idx = idxMap.get(id);
+                            if (idx !== undefined) mask |= 1 << idx;
+                        }
+                        return { item: o.item, mask, coveredIds: o.coveredIds };
+                    })
+                    .filter((x) => x.mask > 0 && x.item.priceCents > 0);
+
+                if (n <= 14) {
+                    const fullMask = (1 << n) - 1;
+                    const INF = Number.MAX_SAFE_INTEGER;
+                    const dp = new Array(fullMask + 1).fill(INF);
+                    const parentMask = new Array(fullMask + 1).fill(-1);
+                    const parentItem = new Array(fullMask + 1).fill(null);
+                    dp[0] = 0;
+
+                    for (let mask = 0; mask <= fullMask; mask++) {
+                        if (dp[mask] === INF) continue;
+                        for (const v of valid) {
+                            if ((mask & v.mask) !== 0) continue;
+                            const next = mask | v.mask;
+                            const nextCost = dp[mask] + v.item.priceCents;
+                            if (nextCost < dp[next]) {
+                                dp[next] = nextCost;
+                                parentMask[next] = mask;
+                                parentItem[next] = v.item;
+                            }
+                        }
+                    }
+
+                    if (dp[fullMask] < INF) {
+                        const plan = [];
+                        let cur = fullMask;
+                        while (cur > 0 && parentItem[cur]) {
+                            plan.push(parentItem[cur]);
+                            cur = parentMask[cur];
+                        }
+                        return plan.reverse();
+                    }
+                }
+
+                const remaining = new Set(targetIds);
+                const plan = [];
+                while (remaining.size > 0) {
+                    let best = null;
+                    let bestScore = Infinity;
+                    for (const o of valid) {
+                        if (o.coveredIds.some((id) => !remaining.has(id))) continue;
+                        const newly = o.coveredIds.filter((id) => remaining.has(id)).length;
+                        if (newly === 0) continue;
+                        const score = o.item.priceCents / newly;
+                        if (score < bestScore) {
+                            bestScore = score;
+                            best = o;
+                        }
+                    }
+                    if (!best) break;
+                    plan.push(best.item);
+                    best.coveredIds.forEach((id) => remaining.delete(id));
+                }
+                return plan;
+            }
+
+            function scFindBestDominoPair(targetIds, candidates, currentBestCents) {
+                if (targetIds.length < 2 || candidates.length < 2) return null;
+                const targetSet = new Set(targetIds);
+                let best = null;
+                let bestCost = currentBestCents;
+
+                for (let i = 0; i < candidates.length; i++) {
+                    for (let j = 0; j < candidates.length; j++) {
+                        if (i === j) continue;
+                        const a = candidates[i];
+                        const b = candidates[j];
+
+                        const union = new Set();
+                        a.coveredTargetIds.forEach((id) => { if (targetSet.has(id)) union.add(id); });
+                        b.coveredTargetIds.forEach((id) => { if (targetSet.has(id)) union.add(id); });
+                        if (union.size !== targetIds.length) continue;
+
+                        const ownedAfterA = new Set(a.unownedItemIds);
+                        let bCostAfterA = 0;
+                        let sharedCount = 0;
+
+                        for (const it of b.unownedItems) {
+                            const coveredByA =
+                                b.matchBy === 'pkg'
+                                    ? ownedAfterA.has(it.pkgId)
+                                    : it.appIds.length > 0 && it.appIds.every((aid) => ownedAfterA.has(aid));
+                            if (coveredByA) sharedCount++;
+                            else bCostAfterA += it.finalWithBundleCents;
+                        }
+
+                        if (sharedCount === 0 || bCostAfterA <= 0) continue;
+
+                        const firstCov = a.coveredTargetIds.filter((id) => targetSet.has(id));
+                        const secondCov = b.coveredTargetIds.filter((id) => targetSet.has(id) && !ownedAfterA.has(id));
+                        if (firstCov.length === 0 || secondCov.length === 0) continue;
+
+                        const totalCost = a.priceCents + bCostAfterA;
+                        if (totalCost < bestCost) {
+                            bestCost = totalCost;
+                            best = {
+                                firstIndex: i,
+                                secondIndex: j,
+                                secondPriceAfterFirst: bCostAfterA,
+                                sharedCount,
+                                totalCostCents: totalCost,
+                                firstCoveredTargets: firstCov,
+                                secondCoveredTargets: secondCov
+                            };
+                        }
+                    }
+                }
+                return best;
+            }
+
+            function scSolveScroogeUnits(units, budgetCents, objective) {
+                if (budgetCents <= 0 || units.length === 0) return [];
+                const eligible = units.filter((u) => u.priceCents > 0 && u.priceCents <= budgetCents);
+                if (eligible.length === 0) return [];
+
+                const n = eligible.length;
+                const parent = Array.from({ length: n }, (_, i) => i);
+                const find = (x) => (parent[x] === x ? x : (parent[x] = find(parent[x])));
+                const unite = (a, b) => {
+                    const ra = find(a);
+                    const rb = find(b);
+                    if (ra !== rb) parent[ra] = rb;
+                };
+
+                const appOwner = new Map();
+                eligible.forEach((u, idx) => {
+                    for (const aid of u.appIds) {
+                        const prev = appOwner.get(aid);
+                        if (prev !== undefined) unite(prev, idx);
+                        else appOwner.set(aid, idx);
+                    }
+                });
+
+                const groupsMap = new Map();
+                eligible.forEach((u, idx) => {
+                    const r = find(idx);
+                    if (!groupsMap.has(r)) groupsMap.set(r, []);
+                    groupsMap.get(r).push(u);
+                });
+
+                const scoreOf = (arr) => {
+                    const sav = arr.reduce((a, u) => a + u.savingsCents, 0);
+                    const games = arr.reduce((a, u) => a + u.appIds.length, 0);
+                    return objective === 'savings' ? { value: sav, tie: games } : { value: games, tie: sav };
+                };
+
+                const groups = [];
+                for (const gUnits of groupsMap.values()) {
+                    const opts = [];
+                    for (const u of gUnits) {
+                        const s = scoreOf([u]);
+                        opts.push({ units: [u], costCents: u.priceCents, value: s.value, tieBreaker: s.tie });
+                    }
+                    const solos = gUnits.filter((u) => u.kind === 'solo');
+                    if (solos.length >= 2 && solos.length <= 5) {
+                        const lim = 1 << solos.length;
+                        for (let mask = 1; mask < lim; mask++) {
+                            if ((mask & (mask - 1)) === 0) continue;
+                            const sub = [];
+                            let cost = 0;
+                            for (let i = 0; i < solos.length; i++) {
+                                if (mask & (1 << i)) {
+                                    sub.push(solos[i]);
+                                    cost += solos[i].priceCents;
+                                }
+                            }
+                            if (cost <= budgetCents) {
+                                const s = scoreOf(sub);
+                                opts.push({ units: sub, costCents: cost, value: s.value, tieBreaker: s.tie });
+                            }
+                        }
+                    }
+                    groups.push(opts);
+                }
+
+                const MAX_SLOTS = 900;
+                const step = Math.max(100, Math.ceil(budgetCents / MAX_SLOTS));
+                const B = Math.floor(budgetCents / step);
+
+                let dpVal = new Float64Array(B + 1).fill(-1);
+                let dpTie = new Float64Array(B + 1).fill(0);
+                let dpExactCost = new Float64Array(B + 1).fill(0);
+                let dpPick = new Array(B + 1).fill(null);
+
+                dpVal[0] = 0;
+                dpPick[0] = [];
+
+                for (const opts of groups) {
+                    const nextVal = Float64Array.from(dpVal);
+                    const nextTie = Float64Array.from(dpTie);
+                    const nextCost = Float64Array.from(dpExactCost);
+                    const nextPick = dpPick.slice();
+
+                    for (let w = 0; w <= B; w++) {
+                        if (dpVal[w] < 0) continue;
+                        const basePick = dpPick[w];
+                        const baseCost = dpExactCost[w];
+
+                        for (const opt of opts) {
+                            const newExactCost = baseCost + opt.costCents;
+                            if (newExactCost > budgetCents) continue;
+                            const nw = Math.min(B, Math.floor(newExactCost / step));
+                            const nv = dpVal[w] + opt.value;
+                            const nt = dpTie[w] + opt.tieBreaker;
+
+                            if (
+                                nv > nextVal[nw] ||
+                                (nv === nextVal[nw] && nt > nextTie[nw]) ||
+                                (nv === nextVal[nw] && nt === nextTie[nw] && newExactCost < nextCost[nw])
+                            ) {
+                                nextVal[nw] = nv;
+                                nextTie[nw] = nt;
+                                nextCost[nw] = newExactCost;
+                                nextPick[nw] = [...basePick, ...opt.units];
+                            }
+                        }
+                    }
+
+                    dpVal = nextVal;
+                    dpTie = nextTie;
+                    dpExactCost = nextCost;
+                    dpPick = nextPick;
+                }
+
+                let bestW = 0;
+                for (let w = 1; w <= B; w++) {
+                    if (
+                        dpVal[w] > dpVal[bestW] ||
+                        (dpVal[w] === dpVal[bestW] && dpTie[w] > dpTie[bestW]) ||
+                        (dpVal[w] === dpVal[bestW] && dpTie[w] === dpTie[bestW] && dpExactCost[w] < dpExactCost[bestW])
+                    ) {
+                        bestW = w;
+                    }
+                }
+
+                return (dpPick[bestW] || []).sort((a, b) => b.savingsCents - a.savingsCents);
+            }
+
+            // --- Analyzers ---
+            async function scAnalyzeSmartCart(onProgress) {
+                const cc = await scResolveCountryCode();
+                onProgress?.('Читаем библиотеку и корзину...');
+
+                const [{ ownedApps, ownedPackages }, cartData] = await Promise.all([
+                    scFetchUserData(),
+                    scReadCartEntries()
+                ]);
+
+                if (cartData.entries.length === 0) {
+                    return {
+                        currencySymbol: scDetectCurrencySymbol(undefined, cc),
+                        currentTotalCents: 0,
+                        optimalTotalCents: 0,
+                        savingsCents: 0,
+                        targets: [],
+                        plan: [],
+                        skippedGiftsCount: cartData.skippedGiftsCount,
+                        source: cartData.source
+                    };
+                }
+
+                const cartBundleIds = cartData.entries.filter((e) => e.type === 'bundle').map((e) => e.id);
+                const cartBundlesMap = await scResolveBundles(cartBundleIds, cc);
+
+                const targetPkgIdsSet = new Set();
+                const bundleIncludedApps = new Set();
+                const rawDomAppIds = [];
+
+                for (const e of cartData.entries) {
+                    if (e.type === 'bundle') {
+                        const b = cartBundlesMap[e.id];
+                        if (b) {
+                            b.packageids.forEach((pid, idx) => {
+                                const aid = Number(b.appids[idx] || 0);
+                                if (aid > 0) bundleIncludedApps.add(aid);
+                                if (!ownedPackages.has(pid) && !(aid && ownedApps.has(aid))) targetPkgIdsSet.add(pid);
+                            });
+                        }
+                    } else if (e.id > 0) {
+                        targetPkgIdsSet.add(e.id);
+                    } else {
+                        rawDomAppIds.push(-e.id);
+                    }
+                }
+
+                const domAppIds = cartData.source === 'dom' ? rawDomAppIds.filter((aid) => !bundleIncludedApps.has(aid)) : rawDomAppIds;
+                const domAppToPkg = new Map();
+
+                if (domAppIds.length > 0) {
+                    const appItems = await scFetchGetItems(domAppIds.map((appid) => ({ appid })), cc, true);
+                    for (const it of appItems) {
+                        const aid = Number(it?.appid || it?.id || 0);
+                        const selfPkg = scExtractSelfPackageOption(it);
+                        if (selfPkg.pkgId > 0) {
+                            targetPkgIdsSet.add(selfPkg.pkgId);
+                            if (aid > 0) domAppToPkg.set(aid, selfPkg.pkgId);
+                        }
+                    }
+                }
+
+                const targetPkgIds = Array.from(targetPkgIdsSet);
+                if (targetPkgIds.length === 0) {
+                    return {
+                        currencySymbol: scDetectCurrencySymbol(undefined, cc),
+                        currentTotalCents: cartData.currentTotalCents,
+                        optimalTotalCents: cartData.currentTotalCents,
+                        savingsCents: 0,
+                        targets: [],
+                        plan: [],
+                        skippedGiftsCount: cartData.skippedGiftsCount,
+                        source: cartData.source
+                    };
+                }
+
+                onProgress?.(`Загружаем данные по ${targetPkgIds.length} товарам...`);
+                const pkgItems = await scFetchGetItems(targetPkgIds.map((packageid) => ({ packageid })), cc, true);
+
+                let sampleFormattedPrice = '';
+                const targets = [];
+                const targetAppIds = new Set();
+                const candidates = [];
+
+                for (const it of pkgItems) {
+                    const pkgId = Number(it?.id || 0);
+                    if (!pkgId) continue;
+                    const appId = Number(it?.appid || it?.included_appids?.[0] || 0);
+                    if (appId > 0) targetAppIds.add(appId);
+
+                    const selfOpt = scExtractSelfPackageOption(it);
+                    if (!sampleFormattedPrice && selfOpt.formatted) sampleFormattedPrice = selfOpt.formatted;
+
+                    const name = useUnescapeHtml(it?.name || `Package #${pkgId}`);
+                    targets.push({ packageId: pkgId, appId, name, basePriceCents: selfOpt.priceCents });
+
+                    if (selfOpt.priceCents > 0) {
+                        candidates.push({
+                            key: `pkg:${pkgId}`,
+                            type: 'package',
+                            id: pkgId,
+                            name,
+                            url: appId > 0 ? `https://store.steampowered.com/app/${appId}/` : `https://store.steampowered.com/sub/${pkgId}/`,
+                            priceCents: selfOpt.priceCents,
+                            coveredTargetPkgIds: [pkgId],
+                            bonusCount: 0,
+                            mustPurchaseAsSet: false,
+                            ownedInBundleCount: 0,
+                            totalInBundleCount: 1,
+                            step: 1
+                        });
+                    }
+                }
+
+                onProgress?.('Ищем все наборы для игр в корзине...');
+                const appItems = await scFetchGetItems(Array.from(targetAppIds).map((appid) => ({ appid })), cc, true);
+
+                const candidateBundleIds = new Set(cartBundleIds);
+                const bundleMustSetMap = new Map();
+
+                for (const it of appItems) {
+                    const opts = Array.isArray(it?.purchase_options) ? it.purchase_options : [];
+                    for (const o of opts) {
+                        if (o?.bundleid) {
+                            const bid = Number(o.bundleid);
+                            candidateBundleIds.add(bid);
+                            bundleMustSetMap.set(bid, Boolean(o.must_purchase_as_set));
+                        }
+                        if (!sampleFormattedPrice && o?.formatted_final_price) sampleFormattedPrice = o.formatted_final_price;
+                    }
+                }
+
+                const allBundlesMap = await scResolveBundles(Array.from(candidateBundleIds), cc);
+                const partiallyOwnedToFetch = [];
+                const exactItemsByBundle = new Map();
+
+                for (const b of Object.values(allBundlesMap)) {
+                    const coveredTargets = b.packageids.filter((pid) => targetPkgIdsSet.has(pid));
+                    if (coveredTargets.length === 0) continue;
+
+                    let ownedCount = 0;
+                    const unownedPkgs = [];
+                    b.packageids.forEach((pid, idx) => {
+                        const aid = b.appids[idx];
+                        const isOwned = ownedPackages.has(pid) || Boolean(aid && ownedApps.has(aid));
+                        if (isOwned) ownedCount++;
+                        else unownedPkgs.push(pid);
+                    });
+
+                    const mustSet = bundleMustSetMap.get(b.bundleid) ?? false;
+                    if (mustSet && ownedCount > 0) continue;
+
+                    if (ownedCount === 0) {
+                        candidates.push({
+                            key: `bundle:${b.bundleid}`,
+                            type: 'bundle',
+                            id: b.bundleid,
+                            name: useUnescapeHtml(b.name),
+                            url: `https://store.steampowered.com/bundle/${b.bundleid}/`,
+                            priceCents: Number(b.final_price || 0),
+                            coveredTargetPkgIds: coveredTargets,
+                            bonusCount: Math.max(0, unownedPkgs.length - coveredTargets.length),
+                            mustPurchaseAsSet: mustSet,
+                            ownedInBundleCount: 0,
+                            totalInBundleCount: b.packageids.length,
+                            step: 1
+                        });
+                    } else {
+                        partiallyOwnedToFetch.push(b);
+                    }
+                }
+
+                if (partiallyOwnedToFetch.length > 0) {
+                    let done = 0;
+                    const total = partiallyOwnedToFetch.length;
+                    onProgress?.(`Уточняем персональные цены наборов (0/${total})...`);
+                    await scRunConcurrent(partiallyOwnedToFetch, 4, async (b) => {
+                        const exact = await scFetchExactBundleData(b.bundleid, ownedPackages, ownedApps);
+                        done++;
+                        onProgress?.(`Уточняем персональные цены наборов (${done}/${total})...`);
+                        if (!exact || exact.priceCents <= 0 || exact.mustPurchaseAsSet) return;
+
+                        const coveredTargets = exact.unownedPkgIds.filter((pid) => targetPkgIdsSet.has(pid));
+                        if (coveredTargets.length === 0) return;
+
+                        exactItemsByBundle.set(b.bundleid, {
+                            unownedPkgIds: exact.unownedPkgIds,
+                            unownedItems: exact.unownedItems
+                        });
+
+                        candidates.push({
+                            key: `bundle:${b.bundleid}`,
+                            type: 'bundle',
+                            id: b.bundleid,
+                            name: useUnescapeHtml(b.name),
+                            url: `https://store.steampowered.com/bundle/${b.bundleid}/`,
+                            priceCents: exact.priceCents,
+                            coveredTargetPkgIds: coveredTargets,
+                            bonusCount: Math.max(0, exact.unownedPkgIds.length - coveredTargets.length),
+                            mustPurchaseAsSet: false,
+                            ownedInBundleCount: b.packageids.length - exact.unownedPkgIds.length,
+                            totalInBundleCount: b.packageids.length,
+                            step: 1
+                        });
+                    });
+                }
+
+                onProgress?.('Подбираем оптимальную комбинацию...');
+                let plan = scSolveDisjointSetCover(targetPkgIds, candidates.map((c) => ({ item: c, coveredIds: c.coveredTargetPkgIds })));
+                let optimalTotalCents = plan.reduce((acc, c) => acc + c.priceCents, 0);
+
+                const ctsBundleCands = candidates.filter((c) => c.type === 'bundle' && !c.mustPurchaseAsSet && exactItemsByBundle.has(c.id));
+                if (ctsBundleCands.length >= 2 && targetPkgIds.length >= 2) {
+                    const dominoInputs = ctsBundleCands.map((c) => {
+                        const ex = exactItemsByBundle.get(c.id);
+                        return {
+                            id: c.id,
+                            priceCents: c.priceCents,
+                            coveredTargetIds: c.coveredTargetPkgIds,
+                            unownedItemIds: ex.unownedPkgIds,
+                            unownedItems: ex.unownedItems,
+                            matchBy: 'pkg'
+                        };
+                    });
+                    const dom = scFindBestDominoPair(targetPkgIds, dominoInputs, optimalTotalCents);
+                    if (dom) {
+                        const first = ctsBundleCands[dom.firstIndex];
+                        const second = ctsBundleCands[dom.secondIndex];
+                        optimalTotalCents = dom.totalCostCents;
+                        plan = [
+                            { ...first, coveredTargetPkgIds: dom.firstCoveredTargets, step: 1 },
+                            {
+                                ...second,
+                                priceCents: dom.secondPriceAfterFirst,
+                                coveredTargetPkgIds: dom.secondCoveredTargets,
+                                ownedInBundleCount: second.ownedInBundleCount + dom.sharedCount,
+                                bonusCount: Math.max(0, second.bonusCount - dom.sharedCount),
+                                step: 2
+                            }
+                        ];
+                    }
+                }
+
+                let currentTotalCents = cartData.currentTotalCents;
+                if (currentTotalCents <= 0) {
+                    for (const e of cartData.entries) {
+                        if (e.type === 'package' && e.id < 0) {
+                            const aid = -e.id;
+                            if (cartData.source === 'dom' && bundleIncludedApps.has(aid)) continue;
+                            const pid = domAppToPkg.get(aid);
+                            const found = pid ? candidates.find((c) => c.key === `pkg:${pid}`) : undefined;
+                            if (found) currentTotalCents += found.priceCents;
+                        } else {
+                            const k = e.type === 'bundle' ? `bundle:${e.id}` : `pkg:${e.id}`;
+                            const found = candidates.find((c) => c.key === k);
+                            if (found) currentTotalCents += found.priceCents;
+                        }
+                    }
+                    if (currentTotalCents <= 0) currentTotalCents = targets.reduce((acc, t) => acc + t.basePriceCents, 0);
+                }
+
+                return {
+                    currencySymbol: scDetectCurrencySymbol(sampleFormattedPrice, cc),
+                    currentTotalCents,
+                    optimalTotalCents,
+                    savingsCents: Math.max(0, currentTotalCents - optimalTotalCents),
+                    targets,
+                    plan,
+                    skippedGiftsCount: cartData.skippedGiftsCount,
+                    source: cartData.source
+                };
+            }
+
+            async function scAnalyzeCartWishlistUpsells(onProgress) {
+                const cc = await scResolveCountryCode();
+                onProgress?.('Читаем корзину, библиотеку и список желаемого...');
+
+                const [{ ownedApps, ownedPackages, wishlistApps }, cartData] = await Promise.all([
+                    scFetchUserData(),
+                    scReadCartEntries()
+                ]);
+
+                if (cartData.entries.length === 0) {
+                    return { currencySymbol: scDetectCurrencySymbol(undefined, cc), cartGamesCount: 0, cartTotalCents: 0, deals: [] };
+                }
+
+                const wishlistSet = new Set(wishlistApps.filter((id) => !ownedApps.has(id)));
+                const cartBundleIds = cartData.entries.filter((e) => e.type === 'bundle').map((e) => e.id);
+                const cartBundlesMap = await scResolveBundles(cartBundleIds, cc);
+
+                const cartPkgIds = new Set();
+                const cartAppIds = new Set();
+
+                for (const e of cartData.entries) {
+                    if (e.type === 'package') {
+                        if (e.id > 0) cartPkgIds.add(e.id);
+                        else cartAppIds.add(-e.id);
+                    } else {
+                        const b = cartBundlesMap[e.id];
+                        if (b) {
+                            b.packageids.forEach((pid, idx) => {
+                                const aid = Number(b.appids[idx] || 0);
+                                if (!ownedPackages.has(pid) && !(aid && ownedApps.has(aid))) {
+                                    cartPkgIds.add(pid);
+                                    if (aid > 0) cartAppIds.add(aid);
+                                }
+                            });
+                        }
+                    }
+                }
+
+                if (cartPkgIds.size > 0) {
+                    const pkgItems = await scFetchGetItems(Array.from(cartPkgIds).map((packageid) => ({ packageid })), cc, false);
+                    for (const it of pkgItems) {
+                        const aid = Number(it?.appid || it?.included_appids?.[0] || 0);
+                        if (aid > 0) cartAppIds.add(aid);
+                    }
+                }
+
+                if (cartAppIds.size === 0) {
+                    return { currencySymbol: scDetectCurrencySymbol(undefined, cc), cartGamesCount: 0, cartTotalCents: cartData.currentTotalCents, deals: [] };
+                }
+
+                onProgress?.(`Ищем наборы для ${cartAppIds.size} игр из корзины...`);
+                const cartAppItems = await scFetchGetItems(Array.from(cartAppIds).map((appid) => ({ appid })), cc, true);
+
+                let sampleFormattedPrice = '';
+                const appMeta = {};
+                const cartCandidateBundleIds = new Set(cartBundleIds);
+                const bundleMustSetMap = {};
+
+                const registerAppItem = (it) => {
+                    const aid = Number(it?.appid || it?.id || 0);
+                    if (!aid) return;
+                    const selfPkg = scExtractSelfPackageOption(it);
+                    if (!sampleFormattedPrice && selfPkg.formatted) sampleFormattedPrice = selfPkg.formatted;
+
+                    const bIds = [];
+                    const opts = Array.isArray(it?.purchase_options) ? it.purchase_options : [];
+                    for (const o of opts) {
+                        if (o?.bundleid) {
+                            const bid = Number(o.bundleid);
+                            bIds.push(bid);
+                            bundleMustSetMap[bid] = Boolean(o.must_purchase_as_set);
+                        }
+                    }
+                    appMeta[aid] = {
+                        name: useUnescapeHtml(it?.name || `App #${aid}`),
+                        pkgId: selfPkg.pkgId,
+                        retailCents: selfPkg.priceCents,
+                        bundleIds: bIds
+                    };
+                };
+
+                for (const it of cartAppItems) {
+                    registerAppItem(it);
+                    const aid = Number(it?.appid || it?.id || 0);
+                    appMeta[aid]?.bundleIds.forEach((bid) => cartCandidateBundleIds.add(bid));
+                }
+
+                const cartRelatedBundles = await scResolveBundles(Array.from(cartCandidateBundleIds), cc);
+                const synergyBundles = [];
+                const needWishlistApps = new Set();
+
+                for (const b of Object.values(cartRelatedBundles)) {
+                    const mustSet = bundleMustSetMap[b.bundleid] ?? false;
+                    let ownedCount = 0;
+                    const cApps = [];
+                    const wApps = [];
+                    let bonusCount = 0;
+
+                    b.packageids.forEach((pid, idx) => {
+                        const aid = Number(b.appids[idx] || 0);
+                        const isOwned = ownedPackages.has(pid) || (aid > 0 && ownedApps.has(aid));
+                        if (isOwned) ownedCount++;
+                        else if (aid > 0 && cartAppIds.has(aid)) cApps.push(aid);
+                        else if (aid > 0 && wishlistSet.has(aid)) wApps.push(aid);
+                        else bonusCount++;
+                    });
+
+                    if (mustSet && ownedCount > 0) continue;
+                    if (cApps.length === 0 || wApps.length === 0) continue;
+
+                    wApps.forEach((aid) => needWishlistApps.add(aid));
+                    synergyBundles.push({ b, cartApps: cApps, addedWishlistApps: wApps, ownedCount, bonusCount });
+                }
+
+                if (synergyBundles.length === 0) {
+                    return { currencySymbol: scDetectCurrencySymbol(sampleFormattedPrice, cc), cartGamesCount: cartAppIds.size, cartTotalCents: cartData.currentTotalCents, deals: [] };
+                }
+
+                onProgress?.(`Пробиваем лучшие соло-варианты для ${needWishlistApps.size} игр желаемого...`);
+                const wlItems = await scFetchGetItems(Array.from(needWishlistApps).map((appid) => ({ appid })), cc, true);
+                const soloCheckBundleIds = new Set();
+
+                for (const it of wlItems) {
+                    registerAppItem(it);
+                    const aid = Number(it?.appid || it?.id || 0);
+                    appMeta[aid]?.bundleIds.forEach((bid) => {
+                        if (!cartRelatedBundles[bid]) soloCheckBundleIds.add(bid);
+                    });
+                }
+
+                const extraSoloBundles = await scResolveBundles(Array.from(soloCheckBundleIds), cc);
+                const allBundles = { ...cartRelatedBundles, ...extraSoloBundles };
+
+                const involvedApps = new Set([...cartAppIds, ...needWishlistApps]);
+                const toExactVerifyIds = new Set();
+
+                for (const s of synergyBundles) {
+                    if (s.ownedCount > 0) toExactVerifyIds.add(s.b.bundleid);
+                }
+
+                const soloBestByApp = {};
+                for (const aid of involvedApps) {
+                    const meta = appMeta[aid];
+                    if (meta && meta.retailCents > 0) {
+                        soloBestByApp[aid] = {
+                            appId: aid,
+                            appName: meta.name,
+                            type: 'package',
+                            id: meta.pkgId || aid,
+                            name: meta.name,
+                            url: `https://store.steampowered.com/app/${aid}/`,
+                            priceCents: meta.retailCents,
+                            retailCents: meta.retailCents
+                        };
+                    }
+                }
+
+                const soloBundlesToCheck = [];
+                for (const b of Object.values(allBundles)) {
+                    const mustSet = bundleMustSetMap[b.bundleid] ?? false;
+                    let ownedCount = 0;
+                    const unownedApps = [];
+
+                    b.packageids.forEach((pid, idx) => {
+                        const aid = Number(b.appids[idx] || 0);
+                        const isOwned = ownedPackages.has(pid) || (aid > 0 && ownedApps.has(aid));
+                        if (isOwned) ownedCount++;
+                        else if (aid > 0) unownedApps.push(aid);
+                    });
+
+                    if (mustSet && ownedCount > 0) continue;
+
+                    if (ownedCount === 0) {
+                        const fullPrice = Number(b.final_price || 0);
+                        if (fullPrice > 0) {
+                            for (const aid of unownedApps) {
+                                if (involvedApps.has(aid) && soloBestByApp[aid] && fullPrice < soloBestByApp[aid].priceCents) {
+                                    soloBestByApp[aid] = {
+                                        appId: aid,
+                                        appName: soloBestByApp[aid].appName,
+                                        type: 'bundle',
+                                        id: b.bundleid,
+                                        name: useUnescapeHtml(b.name),
+                                        url: `https://store.steampowered.com/bundle/${b.bundleid}/`,
+                                        priceCents: fullPrice,
+                                        retailCents: soloBestByApp[aid].retailCents
+                                    };
+                                }
+                            }
+                        }
+                    } else if (unownedApps.length === 1 && involvedApps.has(unownedApps[0])) {
+                        toExactVerifyIds.add(b.bundleid);
+                        soloBundlesToCheck.push({ b, aid: unownedApps[0] });
+                    }
+                }
+
+                const exactMap = {};
+                const verifyArr = Array.from(toExactVerifyIds);
+                if (verifyArr.length > 0) {
+                    let done = 0;
+                    const total = verifyArr.length;
+                    onProgress?.(`Уточняем точные цены наборов (0/${total})...`);
+                    await scRunConcurrent(verifyArr, 2, async (bid) => {
+                        const ex = await scFetchExactBundleData(bid, ownedPackages, ownedApps);
+                        done++;
+                        onProgress?.(`Уточняем точные цены наборов (${done}/${total})...`);
+                        if (ex && !ex.mustPurchaseAsSet && ex.priceCents > 0) exactMap[bid] = ex;
+                    });
+                }
+
+                for (const { b, aid } of soloBundlesToCheck) {
+                    const cur = soloBestByApp[aid];
+                    if (!cur) continue;
+                    const ex = exactMap[b.bundleid];
+                    const priceCents = ex ? ex.priceCents : Math.round(cur.retailCents * (1 - Number(b.bundle_base_discount || 0) / 100));
+                    if (priceCents > 0 && priceCents < cur.priceCents) {
+                        soloBestByApp[aid] = {
+                            appId: aid,
+                            appName: cur.appName,
+                            type: 'bundle',
+                            id: b.bundleid,
+                            name: useUnescapeHtml(b.name),
+                            url: `https://store.steampowered.com/bundle/${b.bundleid}/`,
+                            priceCents,
+                            retailCents: cur.retailCents
+                        };
+                    }
+                }
+
+                const deals = [];
+                for (const s of synergyBundles) {
+                    const cartRetailCents = s.cartApps.reduce((a, id) => a + (appMeta[id]?.retailCents || 0), 0);
+                    const addedRetailCents = s.addedWishlistApps.reduce((a, id) => a + (appMeta[id]?.retailCents || 0), 0);
+                    if (addedRetailCents <= 0) continue;
+
+                    let bundlePriceCents = 0;
+                    let exactVerified = false;
+                    if (s.ownedCount === 0) {
+                        bundlePriceCents = Number(s.b.final_price || 0);
+                        exactVerified = true;
+                    } else if (exactMap[s.b.bundleid]) {
+                        bundlePriceCents = exactMap[s.b.bundleid].priceCents;
+                        exactVerified = true;
+                    } else if (s.bonusCount === 0) {
+                        bundlePriceCents = Math.round((cartRetailCents + addedRetailCents) * (1 - Number(s.b.bundle_base_discount || 0) / 100));
+                    }
+                    if (bundlePriceCents <= 0 || bundlePriceCents >= cartRetailCents + addedRetailCents) continue;
+
+                    const splitPlan = [...s.cartApps, ...s.addedWishlistApps].map((id) => soloBestByApp[id]).filter(Boolean);
+                    const cartBaselineCents = s.cartApps.reduce((a, id) => a + (soloBestByApp[id]?.priceCents ?? appMeta[id]?.retailCents ?? 0), 0);
+                    const addedSoloMinCents = s.addedWishlistApps.reduce((a, id) => a + (soloBestByApp[id]?.priceCents ?? appMeta[id]?.retailCents ?? 0), 0);
+
+                    const separateBestCents = cartBaselineCents + addedSoloMinCents;
+                    const extraCostCents = bundlePriceCents - cartBaselineCents;
+                    let realSavingsCents = addedSoloMinCents - extraCostCents;
+                    let verdict = realSavingsCents > 0 ? 'bundle_cheaper' : 'split_cheaper';
+                    let dominoPlan;
+                    let dominoTotalCents;
+
+                    const exData = exactMap[s.b.bundleid];
+                    if (exData && !exData.mustPurchaseAsSet && exData.unownedItems.length >= 2) {
+                        let bestDominoTotal = Math.min(bundlePriceCents, separateBestCents);
+                        for (const step1 of splitPlan) {
+                            if (step1.type !== 'bundle') continue;
+                            let remCents = 0;
+                            let matched = false;
+                            const remNames = [];
+                            for (const it of exData.unownedItems) {
+                                if (it.appIds.includes(step1.appId)) {
+                                    matched = true;
+                                } else {
+                                    remCents += it.finalWithBundleCents;
+                                    it.appIds.forEach((aid) => {
+                                        const nm = appMeta[aid]?.name;
+                                        if (nm && !remNames.includes(nm)) remNames.push(nm);
+                                    });
+                                }
+                            }
+                            if (!matched || remCents <= 0) continue;
+                            const total = step1.priceCents + remCents;
+                            if (total < bestDominoTotal) {
+                                bestDominoTotal = total;
+                                dominoTotalCents = total;
+                                dominoPlan = [
+                                    { step: 1, type: step1.type, id: step1.id, name: step1.name, url: step1.url, priceCents: step1.priceCents, coveredNames: [step1.appName] },
+                                    { step: 2, type: 'bundle', id: s.b.bundleid, name: useUnescapeHtml(s.b.name), url: `https://store.steampowered.com/bundle/${s.b.bundleid}/`, priceCents: remCents, coveredNames: remNames.length > 0 ? remNames : ['остаток набора'] }
+                                ];
+                            }
+                        }
+                        if (dominoPlan && dominoTotalCents !== undefined) {
+                            verdict = 'domino_cheaper';
+                            realSavingsCents = separateBestCents - dominoTotalCents;
+                        }
+                    }
+
+                    const realDiscountPct = addedSoloMinCents > 0 ? Math.round((Math.abs(realSavingsCents) / addedSoloMinCents) * 100) : 0;
+
+                    deals.push({
+                        bundleId: s.b.bundleid,
+                        bundleName: useUnescapeHtml(s.b.name),
+                        bundleUrl: `https://store.steampowered.com/bundle/${s.b.bundleid}/`,
+                        bundlePriceCents,
+                        verdict,
+                        dominoPlan,
+                        dominoTotalCents,
+                        cartAppIds: s.cartApps,
+                        cartAppNames: s.cartApps.map((id) => appMeta[id]?.name || `App #${id}`),
+                        cartBaselineCents,
+                        cartRetailCents,
+                        addedWishlistAppIds: s.addedWishlistApps,
+                        addedWishlistNames: s.addedWishlistApps.map((id) => appMeta[id]?.name || `App #${id}`),
+                        addedSoloMinCents,
+                        addedRetailCents,
+                        extraCostCents,
+                        realSavingsCents,
+                        realDiscountPct,
+                        splitPlan,
+                        ownedCount: s.ownedCount,
+                        bonusCount: s.bonusCount,
+                        totalCount: s.b.packageids.length,
+                        exactVerified
+                    });
+                }
+
+                deals.sort((a, b) => {
+                    const rank = (v) => (v === 'domino_cheaper' ? 0 : v === 'bundle_cheaper' ? 1 : 2);
+                    if (a.verdict !== b.verdict) return rank(a.verdict) - rank(b.verdict);
+                    return b.realSavingsCents - a.realSavingsCents;
+                });
+
+                return {
+                    currencySymbol: scDetectCurrencySymbol(sampleFormattedPrice, cc),
+                    cartGamesCount: cartAppIds.size,
+                    cartTotalCents: cartData.currentTotalCents,
+                    deals
+                };
+            }
+
+            async function scAnalyzeWishlistGraph(onlyDiscounted, onProgress) {
+                const cc = await scResolveCountryCode();
+                onProgress?.('Загружаем список желаемого и библиотеку...');
+                const { ownedApps, ownedPackages, wishlistApps } = await scFetchUserData();
+
+                const unownedWishlist = wishlistApps.filter((id) => !ownedApps.has(id));
+                if (unownedWishlist.length === 0) {
+                    return { currencySymbol: scDetectCurrencySymbol(undefined, cc), totalWishlistCount: wishlistApps.length, scannedAppsCount: 0, onlyDiscounted, clusters: [], soloDeals: [], scroogeUnits: [] };
+                }
+
+                onProgress?.(`Загружаем цены для ${unownedWishlist.length} игр желаемого...`);
+                const appItems = await scFetchGetItems(unownedWishlist.map((appid) => ({ appid })), cc, true, (done, total) => onProgress?.(`Загружаем игры желаемого (${done}/${total})...`));
+
+                let sampleFormattedPrice = '';
+                const appInfo = new Map();
+                const candidateBundleIds = new Set();
+                const bundleMustSetMap = new Map();
+
+                for (const it of appItems) {
+                    const appId = Number(it?.appid || it?.id || 0);
+                    if (!appId || ownedApps.has(appId)) continue;
+
+                    const selfPkg = scExtractSelfPackageOption(it);
+                    if (!sampleFormattedPrice && selfPkg.formatted) sampleFormattedPrice = selfPkg.formatted;
+                    if (selfPkg.priceCents <= 0) continue;
+                    if (onlyDiscounted && selfPkg.discountPct <= 0) continue;
+
+                    appInfo.set(appId, {
+                        name: useUnescapeHtml(it?.name || `App #${appId}`),
+                        pkgId: selfPkg.pkgId,
+                        priceCents: selfPkg.priceCents,
+                        discountPct: selfPkg.discountPct
+                    });
+
+                    const opts = Array.isArray(it?.purchase_options) ? it.purchase_options : [];
+                    for (const o of opts) {
+                        if (o?.bundleid) {
+                            const bid = Number(o.bundleid);
+                            candidateBundleIds.add(bid);
+                            bundleMustSetMap.set(bid, Boolean(o.must_purchase_as_set));
+                        }
+                    }
+                }
+
+                if (candidateBundleIds.size === 0) {
+                    return { currencySymbol: scDetectCurrencySymbol(sampleFormattedPrice, cc), totalWishlistCount: wishlistApps.length, scannedAppsCount: appInfo.size, onlyDiscounted, clusters: [], soloDeals: [], scroogeUnits: [] };
+                }
+
+                const bundleIdsArr = Array.from(candidateBundleIds);
+                onProgress?.(`Загружаем состав ${bundleIdsArr.length} наборов...`);
+                const bundlesMap = await scResolveBundles(bundleIdsArr, cc, (done, total) => onProgress?.(`Загружаем состав наборов (${done}/${total})...`));
+
+                const graphBundles = [];
+                const partialMetas = [];
+                const allBonusPkgIds = new Set();
+
+                for (const b of Object.values(bundlesMap)) {
+                    const totalCount = b.packageids.length;
+                    if (totalCount === 0) continue;
+
+                    let ownedCount = 0;
+                    const coveredAppIds = [];
+                    const unownedAppIds = [];
+                    const bonusPkgIds = [];
+                    let retailCoveredSum = 0;
+
+                    b.packageids.forEach((pid, idx) => {
+                        const aid = Number(b.appids[idx] || 0);
+                        const isOwned = ownedPackages.has(pid) || (aid > 0 && ownedApps.has(aid));
+                        if (isOwned) {
+                            ownedCount++;
+                        } else {
+                            if (aid > 0) unownedAppIds.push(aid);
+                            if (aid > 0 && appInfo.has(aid)) {
+                                coveredAppIds.push(aid);
+                                retailCoveredSum += appInfo.get(aid).priceCents;
+                            } else if (pid > 0) {
+                                bonusPkgIds.push(pid);
+                            }
+                        }
+                    });
+
+                    if (coveredAppIds.length === 0) continue;
+                    const mustSet = bundleMustSetMap.get(b.bundleid) ?? false;
+                    if (mustSet && ownedCount > 0) continue;
+
+                    if (ownedCount === 0) {
+                        const priceCents = Number(b.final_price || 0);
+                        if (priceCents <= 0 || priceCents >= retailCoveredSum) continue;
+                        graphBundles.push({
+                            bundleId: b.bundleid,
+                            name: useUnescapeHtml(b.name),
+                            url: `https://store.steampowered.com/bundle/${b.bundleid}/`,
+                            priceCents,
+                            coveredAppIds,
+                            unownedAppIds,
+                            ownedCount: 0,
+                            bonusCount: bonusPkgIds.length,
+                            totalCount,
+                            mustPurchaseAsSet: mustSet,
+                            exactVerified: true
+                        });
+                    } else if (bonusPkgIds.length <= 3) {
+                        bonusPkgIds.forEach((pid) => allBonusPkgIds.add(pid));
+                        partialMetas.push({ b, ownedCount, coveredAppIds, unownedAppIds, bonusPkgIds, retailCoveredSum });
+                    }
+                }
+
+                const bonusPkgPrice = new Map();
+                if (allBonusPkgIds.size > 0) {
+                    onProgress?.(`Проверяем цены ${allBonusPkgIds.size} доп. товаров в наборах...`);
+                    const bonusItems = await scFetchGetItems(Array.from(allBonusPkgIds).map((packageid) => ({ packageid })), cc, false);
+                    for (const it of bonusItems) {
+                        const pid = Number(it?.id || 0);
+                        const selfPkg = scExtractSelfPackageOption(it);
+                        if (pid > 0 && selfPkg.priceCents > 0) bonusPkgPrice.set(pid, selfPkg.priceCents);
+                    }
+                }
+
+                const toExactVerify = [];
+                for (const pm of partialMetas) {
+                    const baseDiscount = Number(pm.b.bundle_base_discount || 0);
+                    let bonusSum = 0;
+                    let allBonusKnown = true;
+                    for (const pid of pm.bonusPkgIds) {
+                        const p = bonusPkgPrice.get(pid);
+                        if (p === undefined) {
+                            allBonusKnown = false;
+                            break;
+                        }
+                        bonusSum += p;
+                    }
+                    if (!allBonusKnown) continue;
+
+                    const estPriceCents = Math.round((pm.retailCoveredSum + bonusSum) * (1 - baseDiscount / 100));
+                    if (estPriceCents <= 0 || estPriceCents >= pm.retailCoveredSum) continue;
+
+                    const cand = {
+                        bundleId: pm.b.bundleid,
+                        name: useUnescapeHtml(pm.b.name),
+                        url: `https://store.steampowered.com/bundle/${pm.b.bundleid}/`,
+                        priceCents: estPriceCents,
+                        coveredAppIds: pm.coveredAppIds,
+                        unownedAppIds: pm.unownedAppIds,
+                        ownedCount: pm.ownedCount,
+                        bonusCount: pm.bonusPkgIds.length,
+                        totalCount: pm.b.packageids.length,
+                        mustPurchaseAsSet: false,
+                        exactVerified: false
+                    };
+                    const priority = (pm.coveredAppIds.length > 1 ? 1000000 : 0) + (pm.retailCoveredSum - estPriceCents);
+                    toExactVerify.push({ cand, priority });
+                }
+
+                toExactVerify.sort((a, b) => b.priority - a.priority);
+                const verifySlice = toExactVerify.slice(0, 40);
+                const restClean = toExactVerify.slice(40).filter((x) => x.cand.bonusCount === 0).map((x) => x.cand);
+
+                if (verifySlice.length > 0) {
+                    let done = 0;
+                    const total = verifySlice.length;
+                    onProgress?.(`Уточняем точные цены топ-наборов (0/${total})...`);
+                    await scRunConcurrent(verifySlice, 2, async ({ cand }) => {
+                        const exact = await scFetchExactBundleData(cand.bundleId, ownedPackages, ownedApps);
+                        done++;
+                        onProgress?.(`Уточняем точные цены топ-наборов (${done}/${total})...`);
+                        if (!exact) {
+                            if (cand.bonusCount === 0) graphBundles.push(cand);
+                            return;
+                        }
+                        if (exact.mustPurchaseAsSet || exact.priceCents <= 0) return;
+                        const retailSum = cand.coveredAppIds.reduce((a, id) => a + (appInfo.get(id)?.priceCents || 0), 0);
+                        if (exact.priceCents >= retailSum) return;
+
+                        cand.priceCents = exact.priceCents;
+                        cand.exactVerified = true;
+                        cand.unownedItems = exact.unownedItems;
+                        graphBundles.push(cand);
+                    });
+                }
+                graphBundles.push(...restClean);
+
+                onProgress?.('Строим граф связности и оптимизируем кластеры...');
+
+                const bestSoloBundleByApp = new Map();
+                for (const gb of graphBundles) {
+                    if (gb.coveredAppIds.length !== 1) continue;
+                    const aid = gb.coveredAppIds[0];
+                    const prev = bestSoloBundleByApp.get(aid);
+                    if (!prev || gb.priceCents < prev.priceCents) bestSoloBundleByApp.set(aid, gb);
+                }
+
+                const adj = new Map();
+                for (const gb of graphBundles) {
+                    if (gb.coveredAppIds.length < 2 || gb.unownedAppIds.length > 8) continue;
+                    for (let i = 0; i < gb.coveredAppIds.length; i++) {
+                        for (let j = i + 1; j < gb.coveredAppIds.length; j++) {
+                            const u = gb.coveredAppIds[i];
+                            const v = gb.coveredAppIds[j];
+                            if (!adj.has(u)) adj.set(u, new Set());
+                            if (!adj.has(v)) adj.set(v, new Set());
+                            adj.get(u).add(v);
+                            adj.get(v).add(u);
+                        }
+                    }
+                }
+
+                const visited = new Set();
+                const clusters = [];
+
+                for (const startApp of adj.keys()) {
+                    if (visited.has(startApp)) continue;
+                    const comp = [];
+                    const q = [startApp];
+                    visited.add(startApp);
+                    while (q.length > 0) {
+                        const cur = q.shift();
+                        comp.push(cur);
+                        for (const nxt of adj.get(cur) || []) {
+                            if (!visited.has(nxt)) {
+                                visited.add(nxt);
+                                q.push(nxt);
+                            }
+                        }
+                    }
+                    if (comp.length < 2) continue;
+
+                    const compSet = new Set(comp);
+                    const retailSumCents = comp.reduce((a, id) => a + (appInfo.get(id)?.priceCents || 0), 0);
+                    const soloMinSumCents = comp.reduce((a, id) => {
+                        const retail = appInfo.get(id)?.priceCents || 0;
+                        const soloB = bestSoloBundleByApp.get(id);
+                        return a + (soloB ? Math.min(retail, soloB.priceCents) : retail);
+                    }, 0);
+
+                    const clusterOptions = [];
+                    for (const aid of comp) {
+                        const info = appInfo.get(aid);
+                        clusterOptions.push({
+                            item: {
+                                type: 'package',
+                                id: info.pkgId || aid,
+                                name: info.name,
+                                url: `https://store.steampowered.com/app/${aid}/`,
+                                priceCents: info.priceCents,
+                                coveredAppIds: [aid],
+                                coveredNames: [info.name],
+                                ownedCount: 0,
+                                totalCount: 1,
+                                bonusCount: 0,
+                                step: 1,
+                                exactVerified: true
+                            },
+                            coveredIds: [aid]
+                        });
+                    }
+
+                    let bestSingleBundle = null;
+                    const clusterBundles = [];
+
+                    for (const gb of graphBundles) {
+                        const coveredInComp = gb.coveredAppIds.filter((id) => compSet.has(id));
+                        if (coveredInComp.length === 0) continue;
+                        clusterBundles.push(gb);
+
+                        if (coveredInComp.length === comp.length) {
+                            if (!bestSingleBundle || gb.priceCents < bestSingleBundle.priceCents) {
+                                bestSingleBundle = { bundleId: gb.bundleId, name: gb.name, url: gb.url, priceCents: gb.priceCents };
+                            }
+                        }
+
+                        clusterOptions.push({
+                            item: {
+                                type: 'bundle',
+                                id: gb.bundleId,
+                                name: gb.name,
+                                url: gb.url,
+                                priceCents: gb.priceCents,
+                                coveredAppIds: coveredInComp,
+                                coveredNames: coveredInComp.map((id) => appInfo.get(id)?.name || `App #${id}`),
+                                ownedCount: gb.ownedCount,
+                                totalCount: gb.totalCount,
+                                bonusCount: gb.bonusCount,
+                                step: 1,
+                                exactVerified: gb.exactVerified
+                            },
+                            coveredIds: coveredInComp
+                        });
+                    }
+
+                    let optimalPlan = scSolveDisjointSetCover(comp, clusterOptions);
+                    let optimalTotalCents = optimalPlan.reduce((a, x) => a + x.priceCents, 0);
+                    let isDomino = false;
+
+                    if (comp.length <= 6) {
+                        const ctsBundles = clusterBundles.filter((b) => !b.mustPurchaseAsSet && b.unownedItems && b.unownedItems.length > 0);
+                        const dominoInputs = ctsBundles.map((b) => ({
+                            id: b.bundleId,
+                            priceCents: b.priceCents,
+                            coveredTargetIds: b.coveredAppIds.filter((id) => compSet.has(id)),
+                            unownedItemIds: b.unownedAppIds,
+                            unownedItems: b.unownedItems,
+                            matchBy: 'app'
+                        }));
+                        const dom = scFindBestDominoPair(comp, dominoInputs, optimalTotalCents);
+                        if (dom) {
+                            const a = ctsBundles[dom.firstIndex];
+                            const b = ctsBundles[dom.secondIndex];
+                            optimalTotalCents = dom.totalCostCents;
+                            isDomino = true;
+                            optimalPlan = [
+                                {
+                                    type: 'bundle',
+                                    id: a.bundleId,
+                                    name: a.name,
+                                    url: a.url,
+                                    priceCents: a.priceCents,
+                                    coveredAppIds: dom.firstCoveredTargets,
+                                    coveredNames: dom.firstCoveredTargets.map((id) => appInfo.get(id)?.name || `App #${id}`),
+                                    ownedCount: a.ownedCount,
+                                    totalCount: a.totalCount,
+                                    bonusCount: a.bonusCount,
+                                    step: 1,
+                                    exactVerified: a.exactVerified
+                                },
+                                {
+                                    type: 'bundle',
+                                    id: b.bundleId,
+                                    name: b.name,
+                                    url: b.url,
+                                    priceCents: dom.secondPriceAfterFirst,
+                                    coveredAppIds: dom.secondCoveredTargets,
+                                    coveredNames: dom.secondCoveredTargets.map((id) => appInfo.get(id)?.name || `App #${id}`),
+                                    ownedCount: b.ownedCount + dom.sharedCount,
+                                    totalCount: b.totalCount,
+                                    bonusCount: Math.max(0, b.bonusCount - dom.sharedCount),
+                                    step: 2,
+                                    exactVerified: true
+                                }
+                            ];
+                        }
+                    }
+
+                    if (optimalTotalCents >= retailSumCents) continue;
+
+                    const savingsVsRetailCents = retailSumCents - optimalTotalCents;
+                    const savingsVsSingleBundleCents = bestSingleBundle ? Math.max(0, bestSingleBundle.priceCents - optimalTotalCents) : 0;
+                    const strategy = isDomino ? 'domino' : optimalPlan.length === 1 && optimalPlan[0].type === 'bundle' ? 'merge' : 'split';
+
+                    clusters.push({
+                        id: `cl:${comp.slice().sort((a, b) => a - b).join('_')}`,
+                        appIds: comp,
+                        appNames: comp.map((id) => appInfo.get(id)?.name || `App #${id}`),
+                        retailSumCents,
+                        soloMinSumCents,
+                        bestSingleBundle,
+                        optimalTotalCents,
+                        savingsVsRetailCents,
+                        savingsVsSingleBundleCents,
+                        extraDiscountPct: Math.round((savingsVsRetailCents / retailSumCents) * 100),
+                        strategy,
+                        plan: optimalPlan,
+                        hasBonusItems: optimalPlan.some((p) => p.bonusCount > 0)
+                    });
+                }
+
+                clusters.sort((a, b) => b.savingsVsSingleBundleCents - a.savingsVsSingleBundleCents || b.savingsVsRetailCents - a.savingsVsRetailCents);
+
+                const soloDeals = [];
+                for (const [aid, gb] of bestSoloBundleByApp.entries()) {
+                    const info = appInfo.get(aid);
+                    if (!info || gb.priceCents >= info.priceCents) continue;
+                    const sav = info.priceCents - gb.priceCents;
+                    soloDeals.push({
+                        id: `solo:${aid}:${gb.bundleId}`,
+                        appId: aid,
+                        appName: info.name,
+                        retailPriceCents: info.priceCents,
+                        bundleId: gb.bundleId,
+                        bundleName: gb.name,
+                        bundleUrl: gb.url,
+                        bundlePriceCents: gb.priceCents,
+                        savingsCents: sav,
+                        extraDiscountPct: Math.round((sav / info.priceCents) * 100),
+                        ownedCount: gb.ownedCount,
+                        totalCount: gb.totalCount,
+                        bonusCount: gb.bonusCount,
+                        exactVerified: gb.exactVerified
+                    });
+                }
+                soloDeals.sort((a, b) => b.savingsCents - a.savingsCents);
+
+                const scroogeUnits = [];
+                for (const cl of clusters) {
+                    scroogeUnits.push({
+                        id: cl.id,
+                        kind: 'cluster',
+                        title: cl.appNames.join(' + '),
+                        appIds: cl.appIds,
+                        appNames: cl.appNames,
+                        priceCents: cl.optimalTotalCents,
+                        retailSumCents: cl.retailSumCents,
+                        savingsCents: cl.savingsVsRetailCents,
+                        extraDiscountPct: cl.extraDiscountPct,
+                        strategyLabel: cl.strategy === 'split' ? 'ВРАЗБИВКУ ДЕШЕВЛЕ' : cl.strategy === 'domino' ? 'ДОМИНО (2 ЗАХОДА)' : 'ОБЩИЙ НАБОР',
+                        items: cl.plan,
+                        hasBonusItems: cl.hasBonusItems
+                    });
+                }
+                for (const sd of soloDeals) {
+                    scroogeUnits.push({
+                        id: sd.id,
+                        kind: 'solo',
+                        title: sd.bundleName,
+                        appIds: [sd.appId],
+                        appNames: [sd.appName],
+                        priceCents: sd.bundlePriceCents,
+                        retailSumCents: sd.retailPriceCents,
+                        savingsCents: sd.savingsCents,
+                        extraDiscountPct: sd.extraDiscountPct,
+                        strategyLabel: sd.ownedCount > 0 ? `ДОБИТЬ (${sd.ownedCount}/${sd.totalCount})` : 'СОЛО-НАБОР',
+                        items: [{
+                            type: 'bundle',
+                            id: sd.bundleId,
+                            name: sd.bundleName,
+                            url: sd.bundleUrl,
+                            priceCents: sd.bundlePriceCents,
+                            coveredAppIds: [sd.appId],
+                            coveredNames: [sd.appName],
+                            ownedCount: sd.ownedCount,
+                            totalCount: sd.totalCount,
+                            bonusCount: sd.bonusCount,
+                            step: 1,
+                            exactVerified: sd.exactVerified
+                        }],
+                        hasBonusItems: sd.bonusCount > 0
+                    });
+                }
+
+                return {
+                    currencySymbol: scDetectCurrencySymbol(sampleFormattedPrice, cc),
+                    totalWishlistCount: wishlistApps.length,
+                    scannedAppsCount: appInfo.size,
+                    onlyDiscounted,
+                    clusters,
+                    soloDeals,
+                    scroogeUnits
+                };
+            }
+
+            // --- Styles & UI ---
+            function scInjectStyles() {
+                if (document.getElementById('bsh-smart-cart-styles')) return;
+                GM_addStyle(`
+                    .${BTN_CLASS} {
+                        display: flex; align-items: center; justify-content: center; gap: 8px;
+                        width: 100%; margin-top: 10px; padding: 10px 14px; border: 1px solid rgba(102, 192, 244, 0.45);
+                        border-radius: 3px; background: linear-gradient(90deg, #1b3b52, #244c6a);
+                        color: #c7e4f8; font-size: 13px; font-weight: 600; cursor: pointer;
+                        transition: filter 0.15s ease, border-color 0.15s ease; box-sizing: border-box;
+                    }
+                    .${BTN_CLASS}:hover { filter: brightness(1.15); border-color: #66c0f4; color: #fff; }
+                    #${MODAL_ID} {
+                        position: fixed; inset: 0; z-index: 99999; background: rgba(10, 14, 20, 0.84);
+                        display: flex; align-items: center; justify-content: center; padding: 20px;
+                        font-family: "Motiva Sans", Arial, sans-serif; color: #c7d5e0;
+                    }
+                    .bsh-sc-dialog {
+                        width: 880px; max-width: 96vw; height: 88vh; max-height: 90vh; display: flex; flex-direction: column;
+                        background: #1b2838; border: 1px solid #3d4f63; border-radius: 6px;
+                        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65); overflow: hidden;
+                    }
+                    .bsh-sc-head {
+                        display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;
+                        padding: 12px 18px; background: #141e2a; border-bottom: 1px solid #2a3a4c;
+                    }
+                    .bsh-sc-title { font-size: 16px; font-weight: 700; color: #fff; display: flex; align-items: center; gap: 8px; }
+                    .bsh-sc-close { background: transparent; border: none; color: #8f98a0; font-size: 22px; cursor: pointer; padding: 0 6px; line-height: 1; }
+                    .bsh-sc-close:hover { color: #fff; }
+                    .bsh-sc-tabs { display: flex; flex-shrink: 0; background: #121b25; border-bottom: 1px solid #2a3a4c; padding: 0 18px; gap: 6px; }
+                    .bsh-sc-tab { background: transparent; border: none; border-bottom: 2px solid transparent; color: #8f98a0; font-size: 13px; font-weight: 600; padding: 10px 14px; cursor: pointer; }
+                    .bsh-sc-tab:hover { color: #c7d5e0; }
+                    .bsh-sc-tab.active { color: #66c0f4; border-bottom-color: #66c0f4; }
+                    .bsh-sc-body { padding: 14px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; flex: 1 1 auto; min-height: 0; }
+                    .bsh-sc-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; flex-shrink: 0; background: #131d28; border: 1px solid #2a3a4c; border-radius: 5px; padding: 10px 12px; }
+                    .bsh-sc-modes { display: flex; gap: 6px; flex-wrap: wrap; }
+                    .bsh-sc-mode { padding: 6px 10px; border-radius: 3px; border: 1px solid #2f4358; background: #1b2838; color: #a9bac9; font-size: 12px; font-weight: 600; cursor: pointer; }
+                    .bsh-sc-mode.active { background: #264863; border-color: #66c0f4; color: #fff; }
+                    .bsh-sc-btn-primary { padding: 7px 14px; border: none; border-radius: 3px; cursor: pointer; background: linear-gradient(90deg, #2b6cb0, #3182ce); color: #fff; font-size: 12px; font-weight: 600; }
+                    .bsh-sc-btn-primary:hover { filter: brightness(1.12); }
+                    .bsh-sc-btn-primary:disabled { opacity: 0.55; cursor: default; }
+                    .bsh-sc-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #c7d5e0; cursor: pointer; user-select: none; }
+                    .bsh-sc-select, .bsh-sc-input { background: #0f1720; border: 1px solid #32465b; border-radius: 3px; color: #fff; padding: 5px 8px; font-size: 12px; }
+                    .bsh-sc-input { width: 96px; }
+                    .bsh-sc-search { background: #0f1720; border: 1px solid #32465b; border-radius: 3px; color: #fff; padding: 5px 10px; font-size: 12px; min-width: 200px; flex: 1; }
+                    .bsh-sc-summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; flex-shrink: 0; background: #131d28; border: 1px solid #2a3a4c; border-radius: 5px; padding: 12px 14px; }
+                    .bsh-sc-stat-lbl { font-size: 11px; color: #8f98a0; text-transform: uppercase; letter-spacing: 0.4px; }
+                    .bsh-sc-stat-val { font-size: 17px; font-weight: 700; color: #fff; margin-top: 3px; }
+                    .bsh-sc-stat-val.save { color: #a4d007; }
+                    .bsh-sc-card { background: #16202d; border: 1px solid #28384a; border-radius: 5px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
+                    .bsh-sc-card.selected { border-color: #66c0f4; background: #19293a; }
+                    .bsh-sc-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+                    .bsh-sc-card-left { display: flex; align-items: flex-start; gap: 10px; min-width: 0; flex: 1; }
+                    .bsh-sc-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0; background: #16202d; border: 1px solid #28384a; border-radius: 4px; padding: 10px 12px; }
+                    .bsh-sc-row.selected { border-color: #66c0f4; background: #19293a; }
+                    .bsh-sc-row-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+                    .bsh-sc-row-title { color: #66c0f4; font-weight: 600; font-size: 14px; text-decoration: none; }
+                    .bsh-sc-row-title:hover { color: #fff; text-decoration: underline; }
+                    .bsh-sc-badges { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+                    .bsh-sc-badge { font-size: 11px; padding: 2px 6px; border-radius: 3px; background: #26384d; color: #b9d7ee; }
+                    .bsh-sc-badge.bundle { background: #2b4c24; color: #b8e986; }
+                    .bsh-sc-badge.split { background: #1e4b63; color: #8ed8ff; font-weight: 700; }
+                    .bsh-sc-badge.domino { background: #4e2b5c; color: #e2b5ff; font-weight: 700; }
+                    .bsh-sc-badge.bonus { background: #4a3b18; color: #f5cc6a; }
+                    .bsh-sc-badge.save { background: #22441b; color: #a4d007; font-weight: 700; }
+                    .bsh-sc-covers { font-size: 12px; color: #8f98a0; line-height: 1.35; }
+                    .bsh-sc-compare { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: #9db0c1; background: #111923; border-radius: 4px; padding: 7px 10px; }
+                    .bsh-sc-compare strong { color: #fff; }
+                    .bsh-sc-compare .win { color: #a4d007; font-weight: 700; }
+                    .bsh-sc-steps { display: flex; flex-direction: column; gap: 5px; padding-left: 4px; }
+                    .bsh-sc-step { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; background: #121b26; border: 1px solid #223142; border-radius: 3px; padding: 6px 10px; }
+                    .bsh-sc-row-act { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+                    .bsh-sc-price-col { text-align: right; }
+                    .bsh-sc-price-old { font-size: 11px; color: #7b8894; text-decoration: line-through; }
+                    .bsh-sc-price { font-size: 15px; font-weight: 700; color: #fff; white-space: nowrap; }
+                    .bsh-sc-add { padding: 6px 11px; border: none; border-radius: 3px; cursor: pointer; background: #5c7e10; color: #d2efa9; font-size: 12px; font-weight: 600; white-space: nowrap; }
+                    .bsh-sc-add:hover { background: #6f9814; color: #fff; }
+                    .bsh-sc-add:disabled { opacity: 0.6; cursor: default; }
+                    .bsh-sc-note { font-size: 12px; color: #8f98a0; line-height: 1.45; }
+                    .bsh-sc-pareto { display: flex; flex-wrap: wrap; gap: 8px; background: #111a24; border: 1px solid #253648; border-radius: 4px; padding: 8px 10px; font-size: 12px; flex-shrink: 0; }
+                    .bsh-sc-pareto-pill { background: #1b2a3a; border: 1px solid #2f465e; border-radius: 3px; padding: 4px 8px; cursor: pointer; color: #c7d5e0; }
+                    .bsh-sc-pareto-pill:hover { border-color: #66c0f4; color: #fff; }
+                    .bsh-sc-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0; padding: 12px 18px; background: #121b25; border-top: 1px solid #2a3a4c; }
+                    .bsh-sc-footer-info { font-size: 13px; color: #c7d5e0; }
+                    .bsh-sc-footer-info strong { color: #fff; }
+                    .bsh-sc-footer-info .save { color: #a4d007; font-weight: 700; }
+                `);
+                const marker = document.createElement('meta');
+                marker.id = 'bsh-smart-cart-styles';
+                document.head?.appendChild(marker);
+            }
+
+            const cartState = { cartResult: null, upsellResult: null };
+            const wishlistState = {
+                graph: null,
+                onlyDiscounted: true,
+                mode: 'clusters',
+                noBonus: false,
+                query: '',
+                budget: 0,
+                scroogeObj: 'savings',
+                selectedUnitIds: new Set()
+            };
+
+            function drawCartResult(container, res) {
+                if (res.targets.length === 0) {
+                    container.innerHTML = `<div class="bsh-sc-note">В корзине не найдено товаров «Для моего аккаунта» для оптимизации.</div>`;
+                    return;
+                }
+                const targetNameByPkg = new Map(res.targets.map((t) => [t.packageId, t.name]));
+                const sym = res.currencySymbol;
+                const pct = res.currentTotalCents > 0 && res.savingsCents > 0 ? Math.round((res.savingsCents / res.currentTotalCents) * 100) : 0;
+
+                const summaryHtml = `
+                    <div class="bsh-sc-summary">
+                        <div><div class="bsh-sc-stat-lbl">Текущая корзина</div><div class="bsh-sc-stat-val">${scEscapeHtml(scFormatMoney(res.currentTotalCents, sym))}</div></div>
+                        <div><div class="bsh-sc-stat-lbl">Оптимальный вариант</div><div class="bsh-sc-stat-val">${scEscapeHtml(scFormatMoney(res.optimalTotalCents, sym))}</div></div>
+                        <div><div class="bsh-sc-stat-lbl">Экономия</div><div class="bsh-sc-stat-val ${res.savingsCents > 0 ? 'save' : ''}">${res.savingsCents > 0 ? `${scEscapeHtml(scFormatMoney(res.savingsCents, sym))} (-${pct}%)` : 'Уже оптимум'}</div></div>
+                    </div>`;
+
+                const rowsHtml = res.plan.map((c, idx) => {
+                    const coveredNames = c.coveredTargetPkgIds.map((pid) => targetNameByPkg.get(pid) || `Sub #${pid}`).join(', ');
+                    const stepBadge = c.step === 2 ? `<span class="bsh-sc-badge domino">ШАГ 2 (после оплаты Шага 1)</span>` : '';
+                    const typeBadge = c.type === 'bundle'
+                        ? `<span class="bsh-sc-badge bundle">НАБОР${c.ownedInBundleCount > 0 ? ` (у вас ${c.ownedInBundleCount}/${c.totalInBundleCount})` : ''}</span>`
+                        : `<span class="bsh-sc-badge">ОТДЕЛЬНО</span>`;
+                    const bonusBadge = c.bonusCount > 0 ? `<span class="bsh-sc-badge bonus">+${c.bonusCount} бонусом</span>` : '';
+                    return `
+                        <div class="bsh-sc-row">
+                            <div class="bsh-sc-row-info">
+                                <a class="bsh-sc-row-title" href="${scEscapeHtml(c.url)}" target="_blank" rel="noopener">${scEscapeHtml(c.name)}</a>
+                                <div class="bsh-sc-badges">${stepBadge}${typeBadge}${bonusBadge}</div>
+                                <div class="bsh-sc-covers">Покрывает: ${scEscapeHtml(coveredNames)}</div>
+                            </div>
+                            <div class="bsh-sc-row-act">
+                                <div class="bsh-sc-price">${scEscapeHtml(scFormatMoney(c.priceCents, sym))}</div>
+                                <button type="button" class="bsh-sc-add" data-add-idx="${idx}">В корзину</button>
+                            </div>
+                        </div>`;
+                }).join('');
+
+                const giftNote = res.skippedGiftsCount > 0 ? `<div class="bsh-sc-note">Позиции с пометкой «Подарок» (${res.skippedGiftsCount}) не учитывались.</div>` : '';
+                container.innerHTML = `${summaryHtml}<div style="display:flex;flex-direction:column;gap:8px;">${rowsHtml}</div>${giftNote}`;
+
+                container.querySelectorAll('[data-add-idx]').forEach((btn) => {
+                    btn.addEventListener('click', async () => {
+                        const cand = res.plan[Number(btn.getAttribute('data-add-idx'))];
+                        if (!cand) return;
+                        btn.disabled = true;
+                        btn.textContent = '...';
+                        const ok = await scAddCandidateToCart(cand);
+                        if (ok) btn.textContent = '✓ В корзине';
+                        else { btn.disabled = false; btn.textContent = 'Ошибка'; }
+                    });
+                });
+            }
+
+            function renderCartTabView(body) {
+                body.innerHTML = `
+                    <div class="bsh-sc-toolbar">
+                        <button type="button" class="bsh-sc-btn-primary" id="bsh-sc-run-cart">Проверить текущую корзину</button>
+                        <span class="bsh-sc-note">Ищет оптимальную комбинацию (включая 2-шаговое домино) для игр в корзине.</span>
+                    </div>
+                    <div id="bsh-sc-cart-out" style="display:flex;flex-direction:column;gap:8px;"></div>`;
+                const out = body.querySelector('#bsh-sc-cart-out');
+                const runBtn = body.querySelector('#bsh-sc-run-cart');
+                if (cartState.cartResult) drawCartResult(out, cartState.cartResult);
+                runBtn.addEventListener('click', async () => {
+                    runBtn.disabled = true;
+                    out.innerHTML = `<div class="bsh-sc-note" id="bsh-sc-cart-status">Анализируем корзину...</div>`;
+                    const st = out.querySelector('#bsh-sc-cart-status');
+                    try {
+                        cartState.cartResult = await scAnalyzeSmartCart((msg) => { st.textContent = msg; });
+                        drawCartResult(out, cartState.cartResult);
+                    } catch (err) {
+                        out.innerHTML = `<div class="bsh-sc-note" style="color:#f08a8a;">Ошибка: ${scEscapeHtml(err?.message || String(err))}</div>`;
+                    } finally {
+                        runBtn.disabled = false;
+                    }
+                });
+            }
+
+            function renderUpsellTabView(body) {
+                body.innerHTML = `
+                    <div class="bsh-sc-toolbar">
+                        <button type="button" class="bsh-sc-btn-primary" id="bsh-sc-run-upsell">${cartState.upsellResult ? '⟳ Обновить синергии' : '➕ Найти что добрать из желаемого'}</button>
+                        <span class="bsh-sc-note">Показывает наборы с играми из корзины и желаемого и честно проверяет, выгоднее ли брать вместе или вразбивку.</span>
+                    </div>
+                    <div id="bsh-sc-upsell-out" style="display:flex;flex-direction:column;gap:8px;"></div>`;
+                const out = body.querySelector('#bsh-sc-upsell-out');
+                const runBtn = body.querySelector('#bsh-sc-run-upsell');
+
+                const drawUpsell = (res) => {
+                    const sym = res.currencySymbol;
+                    if (res.cartGamesCount === 0) {
+                        out.innerHTML = `<div class="bsh-sc-note">Корзина пуста — добавьте хотя бы 1 игру, чтобы искать пересечения с желаемым.</div>`;
+                        return;
+                    }
+                    if (res.deals.length === 0) {
+                        out.innerHTML = `<div class="bsh-sc-note">Для игр в корзине (${res.cartGamesCount}) не найдено общих наборов с играми из вашего списка желаемого.</div>`;
+                        return;
+                    }
+
+                    const cardsHtml = res.deals.map((d) => {
+                        const separateBest = d.cartBaselineCents + d.addedSoloMinCents;
+                        const isBundleWin = d.verdict === 'bundle_cheaper';
+                        const isDominoWin = d.verdict === 'domino_cheaper' && d.dominoPlan && d.dominoTotalCents !== undefined;
+                        const verdictBadge = isDominoWin
+                            ? `<span class="bsh-sc-badge domino">🎲 ДОМИНО (2 ЗАХОДА): ${scEscapeHtml(scFormatMoney(d.dominoTotalCents, sym))}</span><span class="bsh-sc-badge save">Выгоднее общего бандла на ${scEscapeHtml(scFormatMoney(d.bundlePriceCents - d.dominoTotalCents, sym))}</span>`
+                            : isBundleWin
+                            ? `<span class="bsh-sc-badge save">✅ ОБЩИЙ НАБОР ВЫГОДНЕЕ НА ${scEscapeHtml(scFormatMoney(d.realSavingsCents, sym))} (-${d.realDiscountPct}%)</span>`
+                            : `<span class="bsh-sc-badge bonus">⚠️ ВРАЗБИВКУ ДЕШЕВЛЕ НА ${scEscapeHtml(scFormatMoney(-d.realSavingsCents, sym))}</span>`;
+
+                        const splitHtml = isDominoWin
+                            ? `<div class="bsh-sc-note" style="color:#e2b5ff;">В 2 транзакции дешевле и общего бандла (${scEscapeHtml(scFormatMoney(d.bundlePriceCents, sym))}), и простой разбивки (${scEscapeHtml(scFormatMoney(separateBest, sym))}):</div>
+                               <div class="bsh-sc-steps">${d.dominoPlan.map((st) => `
+                                 <div class="bsh-sc-step">
+                                   <div style="min-width:0;flex:1;">
+                                     ${st.step === 2 ? `<span class="bsh-sc-badge domino">ШАГ 2 (после оплаты Шага 1)</span> ` : `<span class="bsh-sc-badge split">ШАГ 1</span> `}
+                                     <a class="bsh-sc-row-title" style="font-size:12px;" href="${scEscapeHtml(st.url)}" target="_blank" rel="noopener">${scEscapeHtml(st.name)}</a>
+                                     <span class="bsh-sc-covers"> — ${scEscapeHtml(st.coveredNames.join(', '))}</span>
+                                   </div>
+                                   <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                                     <strong>${scEscapeHtml(scFormatMoney(st.priceCents, sym))}</strong>
+                                     <button type="button" class="bsh-sc-add" style="padding:4px 8px;font-size:11px;" data-upsell-item="${st.type}:${st.id}">В корзину</button>
+                                   </div>
+                                 </div>`).join('')}</div>`
+                            : !isBundleWin
+                            ? `<div class="bsh-sc-note" style="color:#f5cc6a;">Этот набор (${scEscapeHtml(scFormatMoney(d.bundlePriceCents, sym))}) дороже раздельной покупки (${scEscapeHtml(scFormatMoney(separateBest, sym))}). Выгоднее взять отдельно:</div>
+                               <div class="bsh-sc-steps">${d.splitPlan.map((s) => `
+                                 <div class="bsh-sc-step">
+                                   <div style="min-width:0;flex:1;">
+                                     <a class="bsh-sc-row-title" style="font-size:12px;" href="${scEscapeHtml(s.url)}" target="_blank" rel="noopener">${scEscapeHtml(s.name)}</a>
+                                     <span class="bsh-sc-covers"> — ${scEscapeHtml(s.appName)}${s.priceCents < s.retailCents ? ` (вместо ${scEscapeHtml(scFormatMoney(s.retailCents, sym))})` : ''}</span>
+                                   </div>
+                                   <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                                     <strong>${scEscapeHtml(scFormatMoney(s.priceCents, sym))}</strong>
+                                     <button type="button" class="bsh-sc-add" style="padding:4px 8px;font-size:11px;" data-upsell-item="${s.type}:${s.id}">В корзину</button>
+                                   </div>
+                                 </div>`).join('')}</div>`
+                            : '';
+
+                        const extraLabel = isBundleWin
+                            ? (d.extraCostCents <= 0
+                                ? `<span class="win">БЕСПЛАТНО (${scEscapeHtml(scFormatMoney(d.extraCostCents, sym))} к минимуму корзины!)</span>`
+                                : `<span class="win">+${scEscapeHtml(scFormatMoney(d.extraCostCents, sym))}</span> вместо соло-минимума <strong>${scEscapeHtml(scFormatMoney(d.addedSoloMinCents, sym))}</strong>`)
+                            : `<strong>+${scEscapeHtml(scFormatMoney(d.extraCostCents, sym))}</strong> (хуже соло-минимума <span class="win">${scEscapeHtml(scFormatMoney(d.addedSoloMinCents, sym))}</span>)`;
+
+                        return `
+                            <div class="bsh-sc-card">
+                                <div class="bsh-sc-card-top">
+                                    <div class="bsh-sc-row-info">
+                                        <a class="bsh-sc-row-title" href="${scEscapeHtml(d.bundleUrl)}" target="_blank" rel="noopener">${scEscapeHtml(d.bundleName)}</a>
+                                        <div class="bsh-sc-badges">
+                                            ${verdictBadge}
+                                            ${d.ownedCount > 0 ? `<span class="bsh-sc-badge bundle">У вас ${d.ownedCount}/${d.totalCount}</span>` : ''}
+                                            ${d.bonusCount > 0 ? `<span class="bsh-sc-badge bonus">+${d.bonusCount} бонусом</span>` : ''}
+                                        </div>
+                                    </div>
+                                    <div class="bsh-sc-row-act">
+                                        <div class="bsh-sc-price-col">
+                                            <div class="bsh-sc-price-old">${scEscapeHtml(scFormatMoney(d.cartRetailCents + d.addedRetailCents, sym))}</div>
+                                            <div class="bsh-sc-price">${scEscapeHtml(scFormatMoney(d.bundlePriceCents, sym))}</div>
+                                        </div>
+                                        ${isBundleWin ? `<button type="button" class="bsh-sc-add" data-upsell-item="bundle:${d.bundleId}">В корзину</button>` : ''}
+                                    </div>
+                                </div>
+                                <div class="bsh-sc-compare">
+                                    <span>В корзине: <strong>${scEscapeHtml(d.cartAppNames.join(', '))}</strong> (мин. ${scEscapeHtml(scFormatMoney(d.cartBaselineCents, sym))})</span>
+                                    <span>Из желаемого: <strong>${scEscapeHtml(d.addedWishlistNames.join(', '))}</strong></span>
+                                    <span>Доплата в наборе: ${extraLabel}</span>
+                                </div>
+                                ${splitHtml}
+                            </div>`;
+                    }).join('');
+
+                    out.innerHTML = `<div class="bsh-sc-note">Найдено пересечений корзины с желаемым: <strong>${res.deals.length}</strong></div>${cardsHtml}`;
+                    out.querySelectorAll('[data-upsell-item]').forEach((btn) => {
+                        btn.addEventListener('click', async () => {
+                            const [type, rawId] = (btn.getAttribute('data-upsell-item') || '').split(':');
+                            const id = Number(rawId);
+                            if (!id || (type !== 'bundle' && type !== 'package')) return;
+                            btn.disabled = true;
+                            btn.textContent = '...';
+                            const ok = await scAddCandidateToCart({ type, id });
+                            if (ok) btn.textContent = '✓ В корзине';
+                            else { btn.disabled = false; btn.textContent = 'Ошибка'; }
+                        });
+                    });
+                };
+
+                if (cartState.upsellResult) drawUpsell(cartState.upsellResult);
+                runBtn.addEventListener('click', async () => {
+                    runBtn.disabled = true;
+                    out.innerHTML = `<div class="bsh-sc-note" id="bsh-sc-up-st">Ищем пересечения корзины и желаемого...</div>`;
+                    const st = out.querySelector('#bsh-sc-up-st');
+                    try {
+                        cartState.upsellResult = await scAnalyzeCartWishlistUpsells((msg) => { st.textContent = msg; });
+                        runBtn.textContent = '⟳ Обновить синергии';
+                        drawUpsell(cartState.upsellResult);
+                    } catch (err) {
+                        out.innerHTML = `<div class="bsh-sc-note" style="color:#f08a8a;">Ошибка: ${scEscapeHtml(err?.message || String(err))}</div>`;
+                    } finally {
+                        runBtn.disabled = false;
+                    }
+                });
+            }
+
+            function renderStepsHtml(items, sym) {
+                return `<div class="bsh-sc-steps">${items.map((it) => `
+                    <div class="bsh-sc-step">
+                        <div style="min-width:0;flex:1;">
+                            ${it.step === 2 ? `<span class="bsh-sc-badge domino">ШАГ 2 (после оплаты Шага 1)</span> ` : ''}
+                            <a class="bsh-sc-row-title" style="font-size:12px;" href="${scEscapeHtml(it.url)}" target="_blank" rel="noopener">${scEscapeHtml(it.name)}</a>
+                            <span class="bsh-sc-covers"> — ${scEscapeHtml(it.coveredNames.join(', '))}</span>
+                            ${it.bonusCount > 0 ? ` <span class="bsh-sc-badge bonus">+${it.bonusCount} бонусом</span>` : ''}
+                        </div>
+                        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                            <strong>${scEscapeHtml(scFormatMoney(it.priceCents, sym))}</strong>
+                            <button type="button" class="bsh-sc-add" style="padding:4px 8px;font-size:11px;" data-step-add="${it.type}:${it.id}">В корзину</button>
+                        </div>
+                    </div>`).join('')}</div>`;
+            }
+
+            function renderWishlistTabView(body, footer) {
+                const buildSelectableMap = (graph) => {
+                    const map = new Map();
+                    if (!graph) return map;
+                    for (const cl of graph.clusters) {
+                        map.set(cl.id, { priceCents: cl.optimalTotalCents, savingsCents: cl.savingsVsRetailCents, appIds: cl.appIds, items: cl.plan });
+                    }
+                    for (const sd of graph.soloDeals) {
+                        map.set(sd.id, {
+                            priceCents: sd.bundlePriceCents,
+                            savingsCents: sd.savingsCents,
+                            appIds: [sd.appId],
+                            items: [{ type: 'bundle', id: sd.bundleId, name: sd.bundleName, url: sd.bundleUrl, priceCents: sd.bundlePriceCents, coveredAppIds: [sd.appId], coveredNames: [sd.appName], ownedCount: sd.ownedCount, totalCount: sd.totalCount, bonusCount: sd.bonusCount, step: 1, exactVerified: sd.exactVerified }]
+                        });
+                    }
+                    return map;
+                };
+
+                const updateFooter = () => {
+                    if (!wishlistState.graph) { footer.style.display = 'none'; return; }
+                    const selMap = buildSelectableMap(wishlistState.graph);
+                    const picked = Array.from(wishlistState.selectedUnitIds).map((id) => selMap.get(id)).filter(Boolean);
+                    if (picked.length === 0) { footer.style.display = 'none'; return; }
+
+                    const sym = wishlistState.graph.currencySymbol;
+                    const totalCents = picked.reduce((a, x) => a + x.priceCents, 0);
+                    const saveCents = picked.reduce((a, x) => a + x.savingsCents, 0);
+                    const uniqueApps = new Set();
+                    const step1Items = [];
+                    let hasStep2 = false;
+
+                    picked.forEach((p) => {
+                        p.appIds.forEach((id) => uniqueApps.add(id));
+                        p.items.forEach((it) => { if (it.step === 1) step1Items.push(it); else hasStep2 = true; });
+                    });
+
+                    footer.style.display = 'flex';
+                    footer.innerHTML = `
+                        <div class="bsh-sc-footer-info">
+                            Выбрано: <strong>${uniqueApps.size}</strong> игр • <strong>${scEscapeHtml(scFormatMoney(totalCents, sym))}</strong>
+                            <span class="save">(экономия ${scEscapeHtml(scFormatMoney(saveCents, sym))})</span>
+                            ${hasStep2 ? `<div class="bsh-sc-note">Есть планы «Домино»: в корзину добавится Шаг 1, Шаг 2 — после оплаты.</div>` : ''}
+                        </div>
+                        <button type="button" class="bsh-sc-add" id="bsh-sc-batch-add">Добавить в корзину (${step1Items.length})</button>`;
+
+                    const batchBtn = footer.querySelector('#bsh-sc-batch-add');
+                    batchBtn.addEventListener('click', async () => {
+                        batchBtn.disabled = true;
+                        let okCount = 0;
+                        for (let i = 0; i < step1Items.length; i++) {
+                            batchBtn.textContent = `Добавляем (${i + 1}/${step1Items.length})...`;
+                            const ok = await scAddCandidateToCart({ type: step1Items[i].type, id: step1Items[i].id });
+                            if (ok) okCount++;
+                        }
+                        batchBtn.textContent = `✓ Добавлено ${okCount}/${step1Items.length} (F5)`;
+                    });
+                };
+
+                const bindButtons = (root) => {
+                    root.querySelectorAll('[data-step-add]').forEach((btn) => {
+                        btn.addEventListener('click', async () => {
+                            const [type, rawId] = (btn.getAttribute('data-step-add') || '').split(':');
+                            const id = Number(rawId);
+                            if (!id || (type !== 'bundle' && type !== 'package')) return;
+                            btn.disabled = true;
+                            btn.textContent = '...';
+                            const ok = await scAddCandidateToCart({ type, id });
+                            if (ok) btn.textContent = '✓ В корзине';
+                            else { btn.disabled = false; btn.textContent = 'Ошибка'; }
+                        });
+                    });
+                    root.querySelectorAll('.bsh-sc-pick').forEach((cb) => {
+                        cb.addEventListener('change', () => {
+                            const uid = cb.getAttribute('data-uid') || '';
+                            if (cb.checked) wishlistState.selectedUnitIds.add(uid);
+                            else wishlistState.selectedUnitIds.delete(uid);
+                            cb.closest('.bsh-sc-card, .bsh-sc-row')?.classList.toggle('selected', cb.checked);
+                            updateFooter();
+                        });
+                    });
+                };
+
+                body.innerHTML = `
+                    <div class="bsh-sc-toolbar">
+                        <button type="button" class="bsh-sc-btn-primary" id="bsh-sc-run-wl">${wishlistState.graph ? '⟳ Пересканировать' : '🧠 Анализировать желаемое'}</button>
+                        <label class="bsh-sc-check"><input type="checkbox" id="bsh-sc-wl-disc" ${wishlistState.onlyDiscounted ? 'checked' : ''} /> Только со скидкой</label>
+                        <label class="bsh-sc-check"><input type="checkbox" id="bsh-sc-wl-nobonus" ${wishlistState.noBonus ? 'checked' : ''} /> Без лишних игр</label>
+                        <input type="search" class="bsh-sc-search" id="bsh-sc-wl-search" placeholder="Поиск по игре или набору..." value="${scEscapeHtml(wishlistState.query)}" />
+                    </div>
+                    <div class="bsh-sc-toolbar" style="justify-content:space-between;">
+                        <div class="bsh-sc-modes">
+                            <button type="button" class="bsh-sc-mode ${wishlistState.mode === 'clusters' ? 'active' : ''}" data-mode="clusters">⚡ Кластеры (Вместе vs Вразбивку)</button>
+                            <button type="button" class="bsh-sc-mode ${wishlistState.mode === 'solo' ? 'active' : ''}" data-mode="solo">🧩 Соло-минимумы</button>
+                            <button type="button" class="bsh-sc-mode ${wishlistState.mode === 'scrooge' ? 'active' : ''}" data-mode="scrooge">💰 Скрудж (бюджет)</button>
+                        </div>
+                        <div id="bsh-sc-mode-controls" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"></div>
+                    </div>
+                    <div id="bsh-sc-wl-out" style="display:flex;flex-direction:column;gap:8px;"></div>`;
+
+                const out = body.querySelector('#bsh-sc-wl-out');
+                const modeCtrl = body.querySelector('#bsh-sc-mode-controls');
+                const runBtn = body.querySelector('#bsh-sc-run-wl');
+                const discCb = body.querySelector('#bsh-sc-wl-disc');
+                const noBonusCb = body.querySelector('#bsh-sc-wl-nobonus');
+                const searchInp = body.querySelector('#bsh-sc-wl-search');
+
+                const drawContent = () => {
+                    if (!wishlistState.graph) {
+                        out.innerHTML = `<div class="bsh-sc-note">Нажмите «Анализировать желаемое», чтобы построить граф связок и найти оптимальные комбинации.</div>`;
+                        updateFooter();
+                        return;
+                    }
+                    const sym = wishlistState.graph.currencySymbol;
+                    const q = wishlistState.query.trim().toLowerCase();
+
+                    if (wishlistState.mode === 'clusters') {
+                        let list = wishlistState.graph.clusters;
+                        if (wishlistState.noBonus) list = list.filter((c) => !c.hasBonusItems);
+                        if (q) list = list.filter((c) => c.appNames.some((n) => n.toLowerCase().includes(q)) || c.plan.some((p) => p.name.toLowerCase().includes(q)) || (c.bestSingleBundle?.name.toLowerCase().includes(q) ?? false));
+                        if (list.length === 0) {
+                            out.innerHTML = `<div class="bsh-sc-note">Подходящих кластеров не найдено (всего кластеров: ${wishlistState.graph.clusters.length}).</div>`;
+                            updateFooter();
+                            return;
+                        }
+                        const cardsHtml = list.map((cl) => {
+                            const checked = wishlistState.selectedUnitIds.has(cl.id);
+                            const stratBadge = cl.strategy === 'split' ? `<span class="bsh-sc-badge split">⚡ ВРАЗБИВКУ ДЕШЕВЛЕ</span>` : cl.strategy === 'domino' ? `<span class="bsh-sc-badge domino">🎲 ДОМИНО (2 ЗАХОДА)</span>` : `<span class="bsh-sc-badge bundle">📦 ОБЩИЙ НАБОР ВЫГОДНЕЕ</span>`;
+                            const vsSingleHtml = cl.bestSingleBundle ? `<span>Общий бандл (${scEscapeHtml(cl.bestSingleBundle.name)}): <strong>${scEscapeHtml(scFormatMoney(cl.bestSingleBundle.priceCents, sym))}</strong></span>` : '';
+                            const winSingleBadge = cl.savingsVsSingleBundleCents > 0 ? `<span class="bsh-sc-badge save">Выгоднее общего бандла на ${scEscapeHtml(scFormatMoney(cl.savingsVsSingleBundleCents, sym))}</span>` : '';
+                            return `
+                                <div class="bsh-sc-card ${checked ? 'selected' : ''}">
+                                    <div class="bsh-sc-card-top">
+                                        <div class="bsh-sc-card-left">
+                                            <input type="checkbox" class="bsh-sc-pick" data-uid="${scEscapeHtml(cl.id)}" ${checked ? 'checked' : ''} style="cursor:pointer;width:16px;height:16px;margin-top:2px;" />
+                                            <div class="bsh-sc-row-info">
+                                                <div style="font-size:14px;font-weight:700;color:#fff;">${scEscapeHtml(cl.appNames.join(' + '))}</div>
+                                                <div class="bsh-sc-badges">${stratBadge}<span class="bsh-sc-badge save">-${scEscapeHtml(scFormatMoney(cl.savingsVsRetailCents, sym))} (-${cl.extraDiscountPct}%)</span>${winSingleBadge}</div>
+                                            </div>
+                                        </div>
+                                        <div class="bsh-sc-price-col">
+                                            <div class="bsh-sc-price-old">${scEscapeHtml(scFormatMoney(cl.retailSumCents, sym))}</div>
+                                            <div class="bsh-sc-price">${scEscapeHtml(scFormatMoney(cl.optimalTotalCents, sym))}</div>
+                                        </div>
+                                    </div>
+                                    <div class="bsh-sc-compare"><span>Розница: <strong>${scEscapeHtml(scFormatMoney(cl.retailSumCents, sym))}</strong></span>${vsSingleHtml}<span>Оптимум: <span class="win">${scEscapeHtml(scFormatMoney(cl.optimalTotalCents, sym))}</span></span></div>
+                                    ${renderStepsHtml(cl.plan, sym)}
+                                </div>`;
+                        }).join('');
+                        out.innerHTML = `<div class="bsh-sc-note">Показано кластеров: <strong>${list.length}</strong> из ${wishlistState.graph.clusters.length} (проверено игр: ${wishlistState.graph.scannedAppsCount}).</div>${cardsHtml}`;
+                        bindButtons(out);
+                        updateFooter();
+                        return;
+                    }
+
+                    if (wishlistState.mode === 'solo') {
+                        let list = wishlistState.graph.soloDeals;
+                        if (wishlistState.noBonus) list = list.filter((s) => s.bonusCount === 0);
+                        if (q) list = list.filter((s) => s.appName.toLowerCase().includes(q) || s.bundleName.toLowerCase().includes(q));
+                        if (list.length === 0) {
+                            out.innerHTML = `<div class="bsh-sc-note">Одиночных выгодных наборов не найдено.</div>`;
+                            updateFooter();
+                            return;
+                        }
+                        const rowsHtml = list.map((sd) => {
+                            const checked = wishlistState.selectedUnitIds.has(sd.id);
+                            return `
+                                <div class="bsh-sc-row ${checked ? 'selected' : ''}">
+                                    <input type="checkbox" class="bsh-sc-pick" data-uid="${scEscapeHtml(sd.id)}" ${checked ? 'checked' : ''} style="cursor:pointer;width:16px;height:16px;flex-shrink:0;" />
+                                    <div class="bsh-sc-row-info">
+                                        <a class="bsh-sc-row-title" href="${scEscapeHtml(sd.bundleUrl)}" target="_blank" rel="noopener">${scEscapeHtml(sd.bundleName)}</a>
+                                        <div class="bsh-sc-badges">
+                                            <span class="bsh-sc-badge bundle">${sd.ownedCount > 0 ? `У вас ${sd.ownedCount}/${sd.totalCount}` : 'НАБОР'}</span>
+                                            <span class="bsh-sc-badge save">-${scEscapeHtml(scFormatMoney(sd.savingsCents, sym))} (-${sd.extraDiscountPct}%)</span>
+                                            ${sd.bonusCount > 0 ? `<span class="bsh-sc-badge bonus">+${sd.bonusCount} бонусом</span>` : ''}
+                                            ${sd.exactVerified ? '' : `<span class="bsh-sc-badge">≈</span>`}
+                                        </div>
+                                        <div class="bsh-sc-covers">Игра из желаемого: <strong>${scEscapeHtml(sd.appName)}</strong></div>
+                                    </div>
+                                    <div class="bsh-sc-row-act">
+                                        <div class="bsh-sc-price-col">
+                                            <div class="bsh-sc-price-old">${scEscapeHtml(scFormatMoney(sd.retailPriceCents, sym))}</div>
+                                            <div class="bsh-sc-price">${scEscapeHtml(scFormatMoney(sd.bundlePriceCents, sym))}</div>
+                                        </div>
+                                        <button type="button" class="bsh-sc-add" data-step-add="bundle:${sd.bundleId}">В корзину</button>
+                                    </div>
+                                </div>`;
+                        }).join('');
+                        out.innerHTML = `<div class="bsh-sc-note">Показано соло-находок: <strong>${list.length}</strong> из ${wishlistState.graph.soloDeals.length}</div>${rowsHtml}`;
+                        bindButtons(out);
+                        updateFooter();
+                        return;
+                    }
+
+                    let pool = wishlistState.graph.scroogeUnits;
+                    if (wishlistState.noBonus) pool = pool.filter((u) => !u.hasBonusItems);
+                    const bCfg = scGetBudgetConfig(sym);
+                    if (wishlistState.budget <= 0) wishlistState.budget = bCfg.defaultBudget;
+                    const budgetInp = body.querySelector('#bsh-sc-budget');
+                    if (budgetInp && Number(budgetInp.value) !== wishlistState.budget) budgetInp.value = String(wishlistState.budget);
+                    const budgetCents = Math.round(wishlistState.budget * 100);
+                    const picked = scSolveScroogeUnits(pool, budgetCents, wishlistState.scroogeObj);
+                    wishlistState.selectedUnitIds.clear();
+                    picked.forEach((u) => wishlistState.selectedUnitIds.add(u.id));
+
+                    const spentCents = picked.reduce((a, u) => a + u.priceCents, 0);
+                    const retailCents = picked.reduce((a, u) => a + u.retailSumCents, 0);
+                    const savCents = picked.reduce((a, u) => a + u.savingsCents, 0);
+                    const gamesCount = picked.reduce((a, u) => a + u.appIds.length, 0);
+                    const pct = retailCents > 0 ? Math.round((savCents / retailCents) * 100) : 0;
+
+                    const paretoHtml = `<div class="bsh-sc-pareto"><span class="bsh-sc-note" style="align-self:center;">Быстрый бюджет:</span>${bCfg.presets.map((b) => {
+                        const p = scSolveScroogeUnits(pool, b * 100, wishlistState.scroogeObj);
+                        const games = p.reduce((a, u) => a + u.appIds.length, 0);
+                        const sav = p.reduce((a, u) => a + u.savingsCents, 0);
+                        return `<button type="button" class="bsh-sc-pareto-pill" data-preset-budget="${b}">${b} ${scEscapeHtml(sym)} → ${games} игр (-${scEscapeHtml(scFormatMoney(sav, sym))})</button>`;
+                    }).join('')}</div>`;
+
+                    const summaryHtml = picked.length > 0 ? `
+                        <div class="bsh-sc-summary">
+                            <div><div class="bsh-sc-stat-lbl">Потрачено / Остаток</div><div class="bsh-sc-stat-val">${scEscapeHtml(scFormatMoney(spentCents, sym))} <span style="font-size:12px;color:#8f98a0;">(сдача ${scEscapeHtml(scFormatMoney(budgetCents - spentCents, sym))})</span></div></div>
+                            <div><div class="bsh-sc-stat-lbl">Игр из желаемого</div><div class="bsh-sc-stat-val">${gamesCount} шт. <span style="font-size:12px;color:#8f98a0;">(вместо ${scEscapeHtml(scFormatMoney(retailCents, sym))})</span></div></div>
+                            <div><div class="bsh-sc-stat-lbl">Чистая экономия</div><div class="bsh-sc-stat-val save">${scEscapeHtml(scFormatMoney(savCents, sym))} (-${pct}%)</div></div>
+                        </div>` : '';
+
+                    if (picked.length === 0) {
+                        out.innerHTML = `${paretoHtml}<div class="bsh-sc-note">В бюджет ${scEscapeHtml(scFormatMoney(budgetCents, sym))} не поместился ни один оптимизированный набор.</div>`;
+                    } else {
+                        const cardsHtml = picked.map((u) => `
+                            <div class="bsh-sc-card selected">
+                                <div class="bsh-sc-card-top">
+                                    <div class="bsh-sc-card-left">
+                                        <input type="checkbox" class="bsh-sc-pick" data-uid="${scEscapeHtml(u.id)}" checked style="cursor:pointer;width:16px;height:16px;margin-top:2px;" />
+                                        <div class="bsh-sc-row-info">
+                                            <div style="font-size:14px;font-weight:700;color:#fff;">${scEscapeHtml(u.appNames.join(' + '))}</div>
+                                            <div class="bsh-sc-badges"><span class="bsh-sc-badge split">${scEscapeHtml(u.strategyLabel)}</span><span class="bsh-sc-badge save">-${scEscapeHtml(scFormatMoney(u.savingsCents, sym))} (-${u.extraDiscountPct}%)</span></div>
+                                        </div>
+                                    </div>
+                                    <div class="bsh-sc-price-col">
+                                        <div class="bsh-sc-price-old">${scEscapeHtml(scFormatMoney(u.retailSumCents, sym))}</div>
+                                        <div class="bsh-sc-price">${scEscapeHtml(scFormatMoney(u.priceCents, sym))}</div>
+                                    </div>
+                                </div>
+                                ${renderStepsHtml(u.items, sym)}
+                            </div>`).join('');
+                        out.innerHTML = `${paretoHtml}${summaryHtml}${cardsHtml}`;
+                    }
+
+                    out.querySelectorAll('[data-preset-budget]').forEach((btn) => {
+                        btn.addEventListener('click', () => {
+                            wishlistState.budget = Number(btn.getAttribute('data-preset-budget') || bCfg.defaultBudget);
+                            const inp = body.querySelector('#bsh-sc-budget');
+                            if (inp) inp.value = String(wishlistState.budget);
+                            drawContent();
+                        });
+                    });
+
+                    bindButtons(out);
+                    updateFooter();
+                };
+
+                const renderModeControls = () => {
+                    if (wishlistState.mode === 'scrooge') {
+                        const bCfg = scGetBudgetConfig(wishlistState.graph?.currencySymbol || scDetectCurrencySymbol());
+                        modeCtrl.innerHTML = `
+                            <span class="bsh-sc-note">Бюджет:</span>
+                            <input type="number" class="bsh-sc-input" id="bsh-sc-budget" value="${wishlistState.budget || bCfg.defaultBudget}" min="${bCfg.min}" step="${bCfg.step}" />
+                            <select class="bsh-sc-select" id="bsh-sc-scrooge-obj">
+                                <option value="savings" ${wishlistState.scroogeObj === 'savings' ? 'selected' : ''}>Макс. экономия</option>
+                                <option value="games" ${wishlistState.scroogeObj === 'games' ? 'selected' : ''}>Макс. игр</option>
+                            </select>`;
+                        modeCtrl.querySelector('#bsh-sc-budget')?.addEventListener('input', (e) => {
+                            wishlistState.budget = Math.max(0, Number(e.target.value || 0));
+                            drawContent();
+                        });
+                        modeCtrl.querySelector('#bsh-sc-scrooge-obj')?.addEventListener('change', (e) => {
+                            wishlistState.scroogeObj = e.target.value;
+                            drawContent();
+                        });
+                    } else {
+                        modeCtrl.innerHTML = '';
+                    }
+                };
+
+                discCb.addEventListener('change', () => { wishlistState.onlyDiscounted = discCb.checked; });
+                noBonusCb.addEventListener('change', () => { wishlistState.noBonus = noBonusCb.checked; drawContent(); });
+                searchInp.addEventListener('input', () => { wishlistState.query = searchInp.value; drawContent(); });
+
+                body.querySelectorAll('.bsh-sc-mode').forEach((btn) => {
+                    btn.addEventListener('click', () => {
+                        wishlistState.mode = btn.getAttribute('data-mode');
+                        body.querySelectorAll('.bsh-sc-mode').forEach((b) => b.classList.toggle('active', b === btn));
+                        renderModeControls();
+                        drawContent();
+                    });
+                });
+
+                runBtn.addEventListener('click', async () => {
+                    runBtn.disabled = true;
+                    wishlistState.selectedUnitIds.clear();
+                    updateFooter();
+                    out.innerHTML = `<div class="bsh-sc-note" id="bsh-sc-wl-status">Запускаем графовый анализ...</div>`;
+                    const st = out.querySelector('#bsh-sc-wl-status');
+                    try {
+                        wishlistState.graph = await scAnalyzeWishlistGraph(wishlistState.onlyDiscounted, (msg) => { st.textContent = msg; });
+                        runBtn.textContent = '⟳ Пересканировать';
+                        renderModeControls();
+                        drawContent();
+                    } catch (err) {
+                        out.innerHTML = `<div class="bsh-sc-note" style="color:#f08a8a;">Ошибка анализа: ${scEscapeHtml(err?.message || String(err))}</div>`;
+                    } finally {
+                        runBtn.disabled = false;
+                    }
+                });
+
+                renderModeControls();
+                drawContent();
+            }
+
+            function openSmartCartModal() {
+                document.getElementById(MODAL_ID)?.remove();
+                scInjectStyles();
+
+                const overlay = document.createElement('div');
+                overlay.id = MODAL_ID;
+                overlay.innerHTML = `
+                    <div class="bsh-sc-dialog" role="dialog" aria-label="Умная корзина">
+                        <div class="bsh-sc-head">
+                            <div class="bsh-sc-title">🧠 Умная корзина</div>
+                            <button type="button" class="bsh-sc-close" aria-label="Закрыть">&times;</button>
+                        </div>
+                        <div class="bsh-sc-tabs">
+                            <button type="button" class="bsh-sc-tab active" data-tab="cart">Текущая корзина</button>
+                            <button type="button" class="bsh-sc-tab" data-tab="upsell">➕ Добрать к корзине</button>
+                            <button type="button" class="bsh-sc-tab" data-tab="wishlist">Оптимизатор желаемого</button>
+                        </div>
+                        <div class="bsh-sc-body" id="bsh-sc-body"></div>
+                        <div class="bsh-sc-footer" id="bsh-sc-footer" style="display:none;"></div>
+                    </div>`;
+
+                const close = () => {
+                    overlay.remove();
+                    window.removeEventListener('keydown', onKey);
+                };
+                const onKey = (e) => { if (e.key === 'Escape') close(); };
+                overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+                overlay.querySelector('.bsh-sc-close')?.addEventListener('click', close);
+                window.addEventListener('keydown', onKey);
+                document.body.appendChild(overlay);
+
+                const body = overlay.querySelector('#bsh-sc-body');
+                const footer = overlay.querySelector('#bsh-sc-footer');
+                const tabs = Array.from(overlay.querySelectorAll('.bsh-sc-tab'));
+
+                const switchTab = (tab) => {
+                    tabs.forEach((x) => x.classList.toggle('active', x.getAttribute('data-tab') === tab));
+                    footer.style.display = 'none';
+                    if (tab === 'cart') renderCartTabView(body);
+                    else if (tab === 'upsell') renderUpsellTabView(body);
+                    else renderWishlistTabView(body, footer);
+                };
+
+                tabs.forEach((t) => {
+                    t.addEventListener('click', () => switchTab(t.getAttribute('data-tab')));
+                });
+                switchTab('cart');
+            }
+
+            scInjectStyles();
+
+            const mount = () => {
+                const checkoutLinks = Array.from(document.querySelectorAll('a[href*="checkout.steampowered.com/checkout"]'));
+                for (const link of checkoutLinks) {
+                    const wrap = link.parentElement;
+                    const card = wrap?.parentElement;
+                    if (!wrap || !card || card.children.length <= 2) continue;
+                    if (card.querySelector('.' + BTN_CLASS)) continue;
+
+                    const btn = document.createElement('button');
+                    btn.className = BTN_CLASS;
+                    btn.type = 'button';
+                    btn.textContent = '🧠 Умная корзина — найти выгоднее';
+                    btn.addEventListener('click', openSmartCartModal);
+                    wrap.insertAdjacentElement('afterend', btn);
+                }
+            };
+
+            const obs = new MutationObserver(mount);
+            if (document.body) obs.observe(document.body, { childList: true, subtree: true });
+            mount();
+        })();
+    }
+
 
     }
 })();
